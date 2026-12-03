@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import hashlib
+import time
 import tracemalloc
 import zlib
 from collections.abc import AsyncIterator
@@ -14,6 +16,7 @@ import pytest
 
 from downloader.crawling.robots import RobotsChecker
 from downloader.http_client import ContentTooLargeError, HTTPClient, HTTPClientError
+from downloader.wire_stream import read_bounded_response_bytes
 
 
 class _TrackingRedirectStream(httpx.AsyncByteStream):
@@ -350,3 +353,123 @@ async def test_raw_deflate_large_compressible_tail_drains_cleanly() -> None:
 
         with pytest.raises(HTTPClientError, match="Truncated deflate|Invalid deflate"):
             await client.download("https://example.com/truncated")
+
+
+class _SlowDripRobotsStream(httpx.AsyncByteStream):
+    """Async stream yielding chunks slowly to verify end-to-end robots fetch timeout."""
+
+    def __init__(self, chunks: list[bytes], delay_seconds: float) -> None:
+        self._chunks = chunks
+        self._delay_seconds = delay_seconds
+        self.chunks_read = 0
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            await asyncio.sleep(self._delay_seconds)
+            self.chunks_read += 1
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_truncate_on_limit_bounds_raw_wire_bytes_and_truncates_valid_deflate() -> None:
+    """`truncate_on_limit=True` still caps raw compressed wire bytes while truncating valid compressed bodies."""
+    bomb_stream = _TrackingRedirectStream([b"\x00\x00\x00\xff\xff" * 64 for _ in range(100)])
+    valid_raw_deflate = zlib.compress(b"A" * 8192, level=9)[2:-4]
+    assert len(valid_raw_deflate) <= 1024
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/bomb":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/plain", "Content-Encoding": "deflate"},
+                stream=bomb_stream,
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/plain", "Content-Encoding": "deflate"},
+            stream=httpx.ByteStream(valid_raw_deflate),
+            request=request,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with client.stream("GET", "https://example.com/bomb") as bomb_resp:
+            with pytest.raises(ValueError, match="wire limit"):
+                await read_bounded_response_bytes(
+                    bomb_resp,
+                    max_bytes=1024,
+                    on_too_large=lambda actual: ValueError(f"exceeded wire limit: {actual}"),
+                    on_decode_error=ValueError,
+                    truncate_on_limit=True,
+                )
+        assert bomb_stream.chunks_read == 4
+        assert bomb_stream.closed is True
+
+        async with client.stream("GET", "https://example.com/valid") as valid_resp:
+            truncated = await read_bounded_response_bytes(
+                valid_resp,
+                max_bytes=1024,
+                on_too_large=lambda actual: ValueError(f"exceeded wire limit: {actual}"),
+                on_decode_error=ValueError,
+                truncate_on_limit=True,
+            )
+        assert truncated == b"A" * 1024
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_robots_checker_aborts_deflate_wire_bomb_and_slow_drip_timeout() -> None:
+    """`RobotsChecker` stops raw wire-byte deflate bombs early and enforces overall fetch_timeout on slow drips."""
+    bomb_chunks = [b"\x00\x00\x00\xff\xff" * 6400 for _ in range(40)]
+    bomb_stream = _TrackingRedirectStream(bomb_chunks)
+    drip_chunks = [
+        b"User-agent: *\n",
+        b"Disallow: /secret\n",
+        b"# pad\n",
+        b"# pad\n",
+        b"# pad\n",
+        b"# pad\n",
+    ]
+    drip_stream = _SlowDripRobotsStream(drip_chunks, delay_seconds=0.03)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "example.com":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/plain", "Content-Encoding": "deflate"},
+                stream=bomb_stream,
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/plain"},
+            stream=drip_stream,
+            request=request,
+        )
+
+    async with RobotsChecker(
+        robots_cache_ttl=3600,
+        negative_cache_ttl=15,
+        robots_fetch_timeout=0.05,
+        transport=httpx.MockTransport(handler),
+    ) as checker:
+        assert await checker.check_allowed("https://example.com/page") is None
+        assert bomb_stream.chunks_read < len(bomb_chunks)
+        assert bomb_stream.closed is True
+        bomb_entry = checker._cache[("https", "example.com", 443)]
+        assert bomb_entry[1] == ""
+        assert bomb_entry[2] is True
+        assert 0.0 < bomb_entry[0] - time.monotonic() <= 16.0
+
+        assert await checker.check_allowed("https://example.org/secret") is None
+        assert drip_stream.chunks_read < len(drip_chunks)
+        assert drip_stream.closed is True
+        drip_entry = checker._cache[("https", "example.org", 443)]
+        assert drip_entry[1] == ""
+        assert drip_entry[2] is True
+        assert 0.0 < drip_entry[0] - time.monotonic() <= 16.0

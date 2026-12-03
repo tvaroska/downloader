@@ -458,36 +458,37 @@ class RobotsChecker:
         client = self._ensure_http_client()
         current_url = robots_url
         hops = 0
-        while True:
-            async with client.stream("GET", current_url) as response:
-                location = (
-                    response.headers.get("location", "").strip()
-                    if response.status_code in _ROBOTS_REDIRECT_CODES
-                    else ""
-                )
-                if not location:
-                    raw_bytes = await read_bounded_response_bytes(
-                        response,
-                        max_bytes=_MAX_ROBOTS_TXT_BYTES,
-                        on_too_large=lambda actual: ValueError(
-                            f"robots.txt exceeded {_MAX_ROBOTS_TXT_BYTES} bytes ({actual})"
-                        ),
-                        on_decode_error=ValueError,
-                        truncate_on_limit=True,
+        async with asyncio.timeout(self.fetch_timeout):
+            while True:
+                async with client.stream("GET", current_url) as response:
+                    location = (
+                        response.headers.get("location", "").strip()
+                        if response.status_code in _ROBOTS_REDIRECT_CODES
+                        else ""
                     )
-                    body, _ = resolve_charset_and_decode(
-                        raw_bytes, response.headers.get("content-type")
-                    )
-                    return response.status_code, body
-                try:
-                    next_url = str(httpx.URL(str(response.url)).join(location))
-                except httpx.InvalidURL as exc:
-                    raise ValueError(f"Invalid robots.txt redirect Location: {exc}") from exc
+                    if not location:
+                        raw_bytes = await read_bounded_response_bytes(
+                            response,
+                            max_bytes=_MAX_ROBOTS_TXT_BYTES,
+                            on_too_large=lambda actual: ValueError(
+                                f"robots.txt exceeded {_MAX_ROBOTS_TXT_BYTES} bytes ({actual})"
+                            ),
+                            on_decode_error=ValueError,
+                            truncate_on_limit=True,
+                        )
+                        body, _ = resolve_charset_and_decode(
+                            raw_bytes, response.headers.get("content-type")
+                        )
+                        return response.status_code, body
+                    try:
+                        next_url = str(httpx.URL(str(response.url)).join(location))
+                    except httpx.InvalidURL as exc:
+                        raise ValueError(f"Invalid robots.txt redirect Location: {exc}") from exc
 
-            hops += 1
-            if hops > _MAX_ROBOTS_REDIRECTS:
-                raise ValueError(f"robots.txt exceeded {_MAX_ROBOTS_REDIRECTS} redirects")
-            current_url = await self._validate_candidate_url(next_url)
+                hops += 1
+                if hops > _MAX_ROBOTS_REDIRECTS:
+                    raise ValueError(f"robots.txt exceeded {_MAX_ROBOTS_REDIRECTS} redirects")
+                current_url = await self._validate_candidate_url(next_url)
 
     async def _cache_fail_open(
         self,

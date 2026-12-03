@@ -60,7 +60,7 @@ class _BoundedDecodeBuffer:
 
     def record_raw(self, raw_chunk: bytes) -> None:
         self.raw_total += len(raw_chunk)
-        if self.raw_total > self.max_bytes and not self.truncate_on_limit:
+        if self.raw_total > self.max_bytes:
             raise self.on_too_large(self.raw_total)
 
     def step_limit(self) -> int:

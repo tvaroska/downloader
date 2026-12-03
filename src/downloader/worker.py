@@ -193,6 +193,26 @@ async def _finalize_batch_envelope(
         )
 
 
+async def _handle_batch_envelope_cancelled(
+    envelope: BatchQueueEnvelope,
+    *,
+    job_manager: JobStore,
+    worker_queue: WorkQueue,
+) -> bool:
+    """Return True only when the job is explicitly CANCELLED and safe to ack."""
+    try:
+        current = await job_manager.get_job_info(envelope.job_id)
+        if current is not None and current.status == JobStatus.CANCELLED:
+            return True
+        await worker_queue.requeue_batch_job(envelope)
+    except (redis_exc.RedisError, OSError, RuntimeError, ValueError) as exc:
+        logger.warning(
+            f"[WORKER] Failed to requeue cancelled batch job {envelope.job_id}; "
+            f"leaving in processing queue for reclaim: {exc}"
+        )
+    return False
+
+
 async def process_worker_batch_envelope(  # noqa: PLR0913
     envelope: BatchQueueEnvelope,
     *,
@@ -239,10 +259,10 @@ async def process_worker_batch_envelope(  # noqa: PLR0913
             )
             await _finalize_batch_envelope(envelope, batch_req, results, summary, job_manager)
         except asyncio.CancelledError:
-            current = await job_manager.get_job_info(envelope.job_id)
-            if current is None or current.status != JobStatus.CANCELLED:
-                if await worker_queue.requeue_batch_job(envelope):
-                    should_ack = False
+            should_ack = False
+            should_ack = await _handle_batch_envelope_cancelled(
+                envelope, job_manager=job_manager, worker_queue=worker_queue
+            )
             raise
         except Exception as exc:  # noqa: BLE001
             # Isolate dequeued job failures so the worker marks the job FAILED and stays alive.

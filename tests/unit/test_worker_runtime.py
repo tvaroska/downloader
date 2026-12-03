@@ -7,9 +7,11 @@ import logging
 import sys
 import time
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import redis.exceptions as redis_exc
 
 from downloader.config import Settings
 from downloader.dependencies import (
@@ -18,8 +20,9 @@ from downloader.dependencies import (
 )
 from downloader.job_manager import JobInfo, JobManager, JobStatus
 from downloader.ports import BrowserCapacityError
-from downloader.worker import process_worker_browser_task
+from downloader.worker import process_worker_batch_envelope, process_worker_browser_task
 from downloader.worker_queue import (
+    BatchQueueEnvelope,
     BrowserTaskRequest,
     BrowserTaskResponse,
     WorkerQueue,
@@ -288,8 +291,6 @@ class TestSplitWorkerRuntime:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Cover dead-letter handling, reclaim loop, browser error serialization, metrics 404, and CLI exit (`R80`)."""
-        from typing import Any
-
         from downloader.config import WorkerConfig
         from downloader.models.browser_actions import BrowserActionError
         from downloader.ports import (
@@ -540,3 +541,83 @@ class TestSplitWorkerRuntime:
         assert state.domain_throttle is throttle
         assert state.worker_queue is lazy_wq
         await checker.close()
+
+    @pytest.mark.parametrize(
+        ("branch", "expect_ack"),
+        [
+            ("requeue_watch_error", False),
+            ("requeue_returns_false", False),
+            ("get_job_info_error", False),
+            ("already_cancelled", True),
+        ],
+    )
+    async def test_process_worker_batch_envelope_cancellation_requeue_and_ack(
+        self, branch: str, expect_ack: bool
+    ) -> None:
+        """Cancelled batch jobs ack only when explicitly CANCELLED; requeue failures preserve processing entry."""
+        pending_info = JobInfo(
+            job_id="job-cancel-1",
+            status=JobStatus.PENDING,
+            created_at=datetime.now(UTC),
+            total_urls=1,
+            request_data={"urls": [{"url": "https://example.com"}]},
+        )
+        running_info = pending_info.model_copy(update={"status": JobStatus.RUNNING})
+        cancelled_info = pending_info.model_copy(update={"status": JobStatus.CANCELLED})
+
+        post_cancel_side_effect: Any
+        if branch == "get_job_info_error":
+            post_cancel_side_effect = redis_exc.ConnectionError("redis connection lost")
+        elif branch == "already_cancelled":
+            post_cancel_side_effect = cancelled_info
+        else:
+            post_cancel_side_effect = running_info
+
+        mock_jm = MagicMock()
+        mock_jm.get_job_info = AsyncMock(side_effect=[pending_info, post_cancel_side_effect])
+        mock_jm.update_job_status = AsyncMock(return_value=True)
+
+        mock_wq = MagicMock()
+        mock_wq.ack_batch_job = AsyncMock()
+        if branch == "requeue_watch_error":
+            mock_wq.requeue_batch_job = AsyncMock(side_effect=redis_exc.WatchError("conflict"))
+        elif branch == "requeue_returns_false":
+            mock_wq.requeue_batch_job = AsyncMock(return_value=False)
+        else:
+            mock_wq.requeue_batch_job = AsyncMock(return_value=True)
+
+        envelope = BatchQueueEnvelope(
+            job_id="job-cancel-1",
+            trace_headers={},
+            raw_payload='{"job_id":"job-cancel-1","attempt":1}',
+            attempt=1,
+        )
+        started = asyncio.Event()
+        wait_forever = asyncio.Event()
+
+        async def _blocking_batch(*_args: Any, **_kwargs: Any) -> tuple[list[Any], dict[str, Any]]:
+            started.set()
+            await wait_forever.wait()
+            return [], {}
+
+        with patch("downloader.worker.process_background_batch_job", new=_blocking_batch):
+            task = asyncio.create_task(
+                process_worker_batch_envelope(
+                    envelope,
+                    job_manager=mock_jm,
+                    worker_queue=mock_wq,
+                    http_client=MagicMock(),
+                    batch_semaphore=asyncio.Semaphore(1),
+                    pdf_semaphore=asyncio.Semaphore(1),
+                )
+            )
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        if expect_ack:
+            mock_wq.requeue_batch_job.assert_not_awaited()
+            mock_wq.ack_batch_job.assert_awaited_once_with(envelope.raw_payload)
+        else:
+            mock_wq.ack_batch_job.assert_not_awaited()
