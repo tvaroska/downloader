@@ -10,7 +10,12 @@ The ordered list of upcoming work. Each milestone ends in a tagged release; ther
 
 | # | Milestone | Done when | Size / Target |
 | :--- | :--- | :--- | :--- |
+| 9 | `v0.8.8` — Production Ops Hotfix | Raw log confirmed and `BrowserContext._on_route` teardown leak (`F-2026-12-07-003`) fixed with regression test | ~0.25d |
 | Next | `v0.9.0+` — Promote selected items from [`## Unscheduled backlog`](#unscheduled-backlog) | Multi-key quota accounting or stateless Streamable HTTP MCP `2026-07-28` demand triggers scheduling | Unscheduled |
+
+## Milestone 9 — Production Ops Hotfix (`v0.8.8`)
+
+- [ ] **R119 (P3, 0.25d)** *(F-2026-12-07-003, UNCONFIRMED)*: Step 1: inspect raw `gcloud logging read` payload on `download` around `2026-12-06T15:23:38Z` to confirm which URL/timeout/cancellation path left `BrowserContext._on_route()` (`Connection.wrap_api_call`) pending until GC inside `bs4` HTML parsing (`content_converter.py:55-59`) raised `RuntimeError: no running event loop`. Step 2: harden `BrowserSession._teardown_context()` ([`session.py`](../src/downloader/browser/session.py#L579-L597)) and route guard cancellation (`_make_ssrf_route_guard` at `:120-155`) so in-flight `_on_route` tasks drain cleanly on the Playwright loop before `ctx.close()`, with a failing-first regression test per `AGENTS.md`.
 
 ## Unscheduled backlog
 
