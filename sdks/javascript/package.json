@@ -1,6 +1,6 @@
 {
   "name": "@downloader/client",
-  "version": "0.8.7",
+  "version": "0.8.8",
   "description": "Zero-dependency typed JavaScript and TypeScript client for the REST API Downloader service.",
   "type": "module",
   "main": "./src/index.js",
