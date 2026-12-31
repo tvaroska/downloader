@@ -412,3 +412,55 @@ async def test_teardown_isolation_catches_unlisted_exceptions_and_worker_metrics
     finally:
         srv.close()
         await srv.wait_closed()
+
+
+@pytest.mark.unit
+async def test_drain_middleware_tracks_streaming_response_until_last_byte_and_disconnect() -> None:
+    """`M0-07`: `active_requests` stays 1 while a second streamed chunk is blocked and drops on finish/cancel."""
+    from fastapi import FastAPI
+    from starlette.responses import StreamingResponse
+
+    from downloader.drain import DrainMiddleware
+
+    coord = DrainCoordinator()
+    stream_app = FastAPI()
+    stream_app.state.drain_coordinator = coord
+    stream_app.add_middleware(DrainMiddleware)
+    first_sent = asyncio.Event()
+    release_second = asyncio.Event()
+
+    @stream_app.get("/stream")
+    async def _stream() -> StreamingResponse:
+        async def _chunks():
+            yield b"one"
+            first_sent.set()
+            await release_second.wait()
+            yield b"two"
+
+        return StreamingResponse(_chunks(), media_type="text/plain")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=stream_app),
+        base_url="http://testserver",
+    ) as client:
+        req_task = asyncio.create_task(client.get("/stream"))
+        await asyncio.wait_for(first_sent.wait(), timeout=2.0)
+        assert coord.active_requests == 1
+        assert await coord.wait_until_drained(0.02) is False
+
+        release_second.set()
+        resp = await asyncio.wait_for(req_task, timeout=2.0)
+        assert resp.text == "onetwo"
+        assert coord.active_requests == 0
+        assert await coord.wait_until_drained(0.1) is True
+
+        # Client disconnect/cancel while blocked must still decrement to 0.
+        first_sent.clear()
+        release_second.clear()
+        cancel_task = asyncio.create_task(client.get("/stream"))
+        await asyncio.wait_for(first_sent.wait(), timeout=2.0)
+        assert coord.active_requests == 1
+        cancel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+        assert coord.active_requests == 0

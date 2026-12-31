@@ -59,6 +59,35 @@ class TestWebhookDeliveryAndIntegration:
         assert sig_a != sig_b
         assert sig_a != sig_empty
 
+    async def test_webhook_client_disables_trust_env(self) -> None:
+        """`QA-1`/`M2`/`DLS-12`: Webhook delivery constructs `httpx.AsyncClient` with `trust_env=False`."""
+        cfg = Settings()
+        cfg.webhook.max_retries = 1
+        cfg.webhook.backoff_base = 0.0
+        seen_trust_env: list[object] = []
+        orig_client = httpx.AsyncClient
+
+        def _spy_client(*args, **kwargs) -> httpx.AsyncClient:
+            seen_trust_env.append(kwargs.get("trust_env"))
+            return orig_client(*args, **kwargs)
+
+        with (
+            patch(
+                "downloader.services.webhooks.validate_url_async",
+                new=AsyncMock(return_value="https://hooks.example.com/cb"),
+            ),
+            patch("downloader.services.webhooks.httpx.AsyncClient", side_effect=_spy_client),
+        ):
+            res = await deliver_webhook(
+                "https://hooks.example.com/cb",
+                "batch.completed",
+                {"job_id": "1"},
+                settings=cfg,
+                transport=httpx.MockTransport(lambda req: httpx.Response(200, request=req)),
+            )
+        assert res.delivered is True
+        assert seen_trust_env == [False]
+
     async def test_redirect_is_not_followed(self) -> None:
         cfg = Settings()
         cfg.webhook.max_retries = 1
@@ -346,6 +375,7 @@ class TestWebhookDeliveryAndIntegration:
             app.dependency_overrides.pop(get_robots_checker, None)
             app.dependency_overrides.pop(get_domain_throttle, None)
             app.dependency_overrides.pop(get_http_client, None)
+            app.dependency_overrides.pop(get_scheduler_dependency, None)
 
     def test_batch_endpoint_rejects_ssrf_webhook_url(self) -> None:
         mock_jm = MagicMock()
@@ -365,6 +395,7 @@ class TestWebhookDeliveryAndIntegration:
             app.dependency_overrides.pop(get_robots_checker, None)
             app.dependency_overrides.pop(get_domain_throttle, None)
             app.dependency_overrides.pop(get_http_client, None)
+            app.dependency_overrides.pop(get_scheduler_dependency, None)
             app.dependency_overrides.pop(get_job_manager_dependency, None)
 
 

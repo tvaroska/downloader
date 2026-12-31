@@ -11,9 +11,8 @@ import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-import redis.exceptions as redis_exc
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,7 +31,6 @@ from .crawling import DomainThrottle, RobotsChecker
 from .dependencies import build_browser_renderer
 from .drain import DrainCoordinator, DrainMiddleware, install_sigterm_drain_handler
 from .http_client import HTTPClient, RedirectPolicyHook
-from .job_manager import JobManager
 from .logging_config import setup_logging
 from .middleware import MetricsMiddleware, get_system_metrics_collector
 from .models.responses import ErrorResponse
@@ -42,14 +40,28 @@ from .pdf_generator import (
     cleanup_pdf_generator,
     set_shared_pdf_generator,
 )
-from .ports import WorkQueue
+from .ports import JobStore, WorkQueue
 from .ratelimit_middleware import RateLimitMiddleware, reset_rate_limiter
 from .routes.schedules import set_executor as set_schedules_executor
-from .scheduler import ExecutionStorage, ScheduledJobExecutor, SchedulerService
 from .telemetry import configure_telemetry, shutdown_telemetry
 from .transformers.ocr import shutdown_ocr_executor
 from .validation import EgressPolicy, canonical_host
-from .worker_queue import WorkerQueue
+
+if TYPE_CHECKING:
+    from .job_manager import JobManager
+
+
+class _NoRedisError(Exception):
+    """Sentinel exception when optional `redis` extra is not installed."""
+
+
+_REDIS_ERROR: type[Exception] = _NoRedisError
+try:
+    from redis.exceptions import RedisError as _RedisError
+
+    _REDIS_ERROR = _RedisError
+except ImportError:
+    pass
 
 settings = get_settings()
 setup_logging(settings.logging)
@@ -98,17 +110,24 @@ async def _init_redis_and_crawling(
     app: FastAPI,
     current_settings: Settings,
     egress_policy: EgressPolicy,
-) -> JobManager | None:
+) -> JobStore | None:
     job_manager: JobManager | None = None
     if current_settings.redis.redis_uri:
-        job_manager = JobManager(
+        try:
+            from .job_manager import JobManager as _JobManager
+            from .worker_queue import WorkerQueue as _WorkerQueue
+        except ImportError as exc:
+            raise RuntimeError(
+                "REDIS_URI requires optional dependencies: install downloader[stateful]"
+            ) from exc
+        job_manager = _JobManager(
             current_settings.redis.redis_uri,
             max_connections=current_settings.redis.max_connections,
         )
         await job_manager.connect()
         app.state.job_manager = job_manager
         app.state.worker_queue = (
-            WorkerQueue(
+            _WorkerQueue(
                 job_manager.redis_client,
                 max_remote_browser_calls=current_settings.worker.max_remote_browser_calls,
                 max_attempts=current_settings.worker.max_attempts,
@@ -167,13 +186,20 @@ def _init_pdf_generator(
 async def _init_scheduler(
     app: FastAPI,
     current_settings: Settings,
-    job_manager: JobManager | None,
+    job_manager: Any | None,
     http_client: HTTPClient,
 ) -> None:
     if not current_settings.redis.redis_uri or job_manager is None:
         app.state.scheduler = None
         app.state.execution_storage = None
         return
+
+    try:
+        from .scheduler import ExecutionStorage, ScheduledJobExecutor, SchedulerService
+    except ImportError as exc:
+        raise RuntimeError(
+            "Scheduler requires optional dependencies: install downloader[stateful]"
+        ) from exc
 
     scheduler_service = SchedulerService(
         redis_uri=current_settings.redis.redis_uri,
@@ -455,7 +481,7 @@ async def _probe_job_manager_status(job_manager: Any) -> dict[str, Any]:
     try:
         await cast(Awaitable[bool], redis_client.ping())
         status_dict["status"] = "connected"
-    except (redis_exc.RedisError, OSError, RuntimeError):
+    except (_REDIS_ERROR, OSError, RuntimeError):
         status_dict["status"] = "error"
     try:
         _JOB_MANAGER_PROBE_CACHE[job_manager] = (now, client_id, dict(status_dict))
@@ -472,7 +498,7 @@ def _probe_workers_status(app_settings: Settings, worker_queue: WorkQueue | None
     }
 
 
-async def _get_scheduler_status_nonblocking(scheduler: SchedulerService) -> dict[str, Any]:
+async def _get_scheduler_status_nonblocking(scheduler: Any) -> dict[str, Any]:
     """Read scheduler status without running synchronous RedisJobStore I/O on the event loop."""
     cached_getter = getattr(scheduler, "get_cached_status", None)
     if callable(cached_getter):
@@ -485,7 +511,8 @@ async def _get_scheduler_status_nonblocking(scheduler: SchedulerService) -> dict
     inner = getattr(scheduler, "_scheduler", None)
     started = getattr(scheduler, "_started", None)
     if inner is None or not isinstance(started, bool):
-        return await scheduler.get_status()
+        raw_status: dict[str, Any] = dict(await scheduler.get_status())
+        return raw_status
     if not started:
         return {"status": "stopped"}
 
@@ -543,7 +570,7 @@ async def health_check(request: Request) -> dict[str, Any] | Response:
     pdf_util = (pdf_in_use / pdf_limit) * 100 if pdf_limit > 0 else 0.0
     pdf_available = getattr(request.app.state, "pdf_generator", None) is not None
 
-    scheduler: SchedulerService | None = getattr(request.app.state, "scheduler", None)
+    scheduler: Any = getattr(request.app.state, "scheduler", None)
     scheduler_status: dict[str, Any] = {"available": scheduler is not None}
     if scheduler is not None:
         scheduler_status.update(await _get_scheduler_status_nonblocking(scheduler))

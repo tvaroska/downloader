@@ -31,6 +31,7 @@ from ..validation import (
     SSRFProtectionError,
     URLValidationError,
     canonical_origin,
+    redact_url_for_log,
     sanitize_user_agent,
     validate_url_async,
 )
@@ -117,7 +118,9 @@ def _make_ssrf_route_guard(
     *,
     context: Any = None,
 ) -> Callable[[Any], Awaitable[None]]:
-    async def _guard(route: Any) -> None:
+    guard_tasks = getattr(context, "_ssrf_guard_tasks", None) if context is not None else None
+
+    async def _guard_body(route: Any) -> None:
         req = getattr(route, "request", None)
         req_url = getattr(req, "url", "") or ""
         parsed = urlparse(req_url)
@@ -127,13 +130,14 @@ def _make_ssrf_route_guard(
             await _safe_route_reply(route.continue_)
             return
 
+        safe_url = redact_url_for_log(req_url)
         if scheme not in ("http", "https"):
-            logger.warning(f"Blocked browser request with disallowed scheme '{scheme}': {req_url}")
+            logger.warning(f"Blocked browser request with disallowed scheme '{scheme}': {safe_url}")
             _record_navigation_violation(
                 context,
                 req,
                 SSRFProtectionError(
-                    f"Browser request with disallowed scheme '{scheme}': {req_url}"
+                    f"Browser request with disallowed scheme '{scheme}': {safe_url}"
                 ),
             )
             await _safe_route_reply(route.abort, "accessdenied")
@@ -145,12 +149,24 @@ def _make_ssrf_route_guard(
             else:
                 await validate_url_async(req_url, get_settings())
         except URLValidationError as exc:
-            logger.warning(f"Blocked browser request failing SSRF validation ({req_url}): {exc}")
+            logger.warning(f"Blocked browser request failing SSRF validation ({safe_url}): {exc}")
             _record_navigation_violation(context, req, exc)
             await _safe_route_reply(route.abort, "accessdenied")
             return
 
         await _safe_route_reply(route.continue_)
+
+    async def _guard(route: Any) -> None:
+        if not isinstance(guard_tasks, set):
+            await _guard_body(route)
+            return
+        task = asyncio.create_task(_guard_body(route))
+        guard_tasks.add(task)
+        task.add_done_callback(guard_tasks.discard)
+        try:
+            await task
+        finally:
+            guard_tasks.discard(task)
 
     return _guard
 
@@ -239,6 +255,10 @@ async def install_ssrf_route_guard(
     if not callable(route_fn):
         raise TypeError("BrowserContext must expose a callable route() method for SSRF protection")
 
+    try:
+        context._ssrf_guard_tasks = set()
+    except (AttributeError, TypeError):
+        pass
     listener = _register_redirect_listener(context, egress_policy)
     guard = _make_ssrf_route_guard(egress_policy, context=context)
     await _maybe_await(route_fn("**/*", guard))
@@ -247,7 +267,8 @@ async def install_ssrf_route_guard(
         on_fn, on_request = listener
         try:
             await _maybe_await(on_fn("request", on_request))
-        except (PlaywrightError, RuntimeError, TypeError) as exc:
+            context._ssrf_request_listener = on_request
+        except (PlaywrightError, RuntimeError, TypeError, AttributeError) as exc:
             logger.debug(f"Could not attach redirect listener on browser context: {exc}")
 
 
@@ -577,21 +598,37 @@ class BrowserSession:
         return None
 
     async def _teardown_context(self, ctx: Any) -> None:
+        listener = getattr(ctx, "_ssrf_request_listener", None)
+        remove_listener = getattr(ctx, "remove_listener", None)
+        if listener is not None and callable(remove_listener):
+            try:
+                await _maybe_await(remove_listener("request", listener))
+            except (PlaywrightError, RuntimeError, OSError, TypeError) as exc:
+                logger.debug(f"Browser context remove_listener ignored during cleanup: {exc}")
+            try:
+                ctx._ssrf_request_listener = None
+            except (AttributeError, TypeError):
+                pass
+
         unroute_all = getattr(ctx, "unroute_all", None)
         if callable(unroute_all):
             try:
-                await _maybe_await(unroute_all(behavior="ignoreErrors"))
-            except (PlaywrightError, RuntimeError, OSError, TypeError) as exc:
+                await asyncio.wait_for(
+                    _maybe_await(unroute_all(behavior="wait")),
+                    timeout=2.0,
+                )
+            except (TimeoutError, PlaywrightError, RuntimeError, OSError, TypeError) as exc:
                 logger.debug(f"Browser context unroute_all ignored during cleanup: {exc}")
 
-        pending = getattr(ctx, "_ssrf_redirect_tasks", None)
-        if isinstance(pending, set) and pending:
-            tasks = list(pending)
-            pending.clear()
-            for task in tasks:
-                if hasattr(task, "done") and not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        for attr in ("_ssrf_guard_tasks", "_ssrf_redirect_tasks"):
+            pending = getattr(ctx, attr, None)
+            if isinstance(pending, set) and pending:
+                tasks = list(pending)
+                pending.clear()
+                for task in tasks:
+                    if hasattr(task, "done") and not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
         await _maybe_await(ctx.close())
 

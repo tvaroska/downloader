@@ -30,6 +30,7 @@ from .ports import (
 from .transformers.common import extract_main_content_node
 from .transformers.markdown import html_to_markdown
 from .transformers.plaintext import html_to_plaintext
+from .validation import redact_text_for_log, redact_url_for_log
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +234,10 @@ def needs_js_render(
             decoded_html, _ = resolve_charset_and_decode(content, content_type)
             soup = BeautifulSoup(decoded_html, "lxml")
         except (RecursionError, ValueError, TypeError, RuntimeError) as exc:
-            logger.warning(f"HTML detection failed for {url}: {exc}")
+            logger.warning(
+                f"HTML detection failed for {redact_url_for_log(url)}: "
+                f"{redact_text_for_log(str(exc))}"
+            )
             return False
 
     return _classify_parsed_html_for_js(url, soup, len(content), cfg)

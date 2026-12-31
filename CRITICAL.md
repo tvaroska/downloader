@@ -11,11 +11,11 @@ Registry of protected/sensitive paths. Any task touching a path here
 | `src/downloader/auth.py` | API-key authentication (Bearer / X-API-Key). Auth bypass = full compromise. |
 | `src/downloader/validation.py` | SSRF protection / URL & header sanitization. The core safety boundary — regressions expose internal network. |
 | `src/downloader/ssrf_transport.py` | DNS-pinned `SSRFSafeNetworkBackend` & `SSRFSafeHTTPTransport` (`trust_env=False`); prevents DNS-rebinding TOCTOU at `connect_tcp`. |
-| `src/downloader/http_client.py` | Redirect SSRF hop validation, custom header forwarding, and streaming `CONTENT_MAX_DOWNLOAD_SIZE` (`HTTP 413`) DoS boundary. |
+| `src/downloader/http_client.py` / `src/downloader/wire_stream.py` | Redirect SSRF hop validation, header forwarding, and bounded multi-member wire decompression (`HTTP 413`). |
 | `src/downloader/crawling/*` | Stateless-first `robots.txt` SSRF/egress safety (`robots:v2:{scheme}:{netloc}`) and atomic per-domain `Crawl-delay` throttling. |
 | `src/downloader/config.py` / `src/downloader/runtime_config.py` | Pydantic Settings (`60+` params); defines security defaults (SSRF, CORS, rate limits, trusted proxies, ethical crawling, OCR pixel caps, webhook/drain/worker/OTel limits). |
 | `src/downloader/services/webhooks.py` | Outbound webhook delivery; DNS-pinned SSRF transport (`trust_env=False`, `follow_redirects=False`), HMAC-SHA256 signing, and secret redaction. |
-| `src/downloader/quota/*` | Per-key quota enforcement (deferred post-`v0.7.0`). Bugs let tenants exceed limits or DoS others. |
+| `src/downloader/services/multi_format.py` / `src/downloader/transformers/common.py` | Multi-format UTF-8 JSON budget (20 MiB cap), render-status headers, and main-story extraction. |
 | `src/downloader/ratelimit_middleware.py` | Moving-window rate-limit enforcement (`HTTP 429` + `Retry-After`), `RATELIMIT_TRUSTED_PROXIES`, and auth/unauth bucket isolation. |
 | `src/downloader/browser/` | Playwright process isolation, max-use recycling, allowlisted declarative `actions.py` (zero JS eval), and hardening. Sandbox escape = RCE surface. |
 | `src/downloader/pdf_generator.py` / `src/downloader/content_converter.py` | Unified `pdf_semaphore` browser concurrency, Playwright SSRF `context.route("**/*", ...)` guard, screenshot/PDF capture, and idle browser scale-to-zero. |

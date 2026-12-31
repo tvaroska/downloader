@@ -9,7 +9,7 @@ This directory contains practical examples demonstrating how to use the REST API
    ```bash
    # Using Docker (recommended)
    docker build -t downloader .
-   docker run -p 8000:80 downloader
+   docker run -p 8000:8000 downloader
 
    # Or locally with uv
    uv run python run.py
@@ -38,7 +38,7 @@ This directory contains practical examples demonstrating how to use the REST API
 
 1. **Start the server**:
    ```bash
-   docker run -p 8000:80 downloader
+   docker run -p 8000:8000 downloader
    ```
 
 2. **Test basic functionality**:
@@ -157,7 +157,7 @@ Should return:
 ```json
 {
   "status": "healthy",
-  "version": "0.5.0",
+  "version": "0.8.8",
   "auth_enabled": false,
   "auth_methods": null
 }

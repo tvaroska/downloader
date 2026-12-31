@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import os
 import signal
@@ -48,6 +49,51 @@ def _extract_browser_pid(browser: Any) -> int | None:
     proc = _extract_browser_process(browser)
     raw_pid = getattr(proc, "pid", None) if proc is not None else getattr(browser, "pid", None)
     return raw_pid if isinstance(raw_pid, int) and raw_pid > 0 else None
+
+
+async def _invoke_optional(fn: Any, *, timeout: float | None = None) -> bool:
+    """Invoke a sync or async teardown hook; returns True when an awaitable or sync call ran."""
+    if not callable(fn):
+        return False
+    res = fn()
+    if inspect.isawaitable(res):
+        if timeout is not None:
+            await asyncio.wait_for(res, timeout=timeout)
+        else:
+            await res
+        return True
+    return timeout is None
+
+
+async def _teardown_browser_transport(
+    browser: Any,
+    *,
+    allow_connection_stop: bool,
+    timeout: float,
+) -> tuple[bool, bool]:
+    """Dispose Playwright driver transport when `browser.close()` hangs (`DLC-6`).
+
+    Returns `(stopped_something, connection_stopped)`.
+    """
+    impl = getattr(browser, "_impl_obj", None)
+    if impl is None:
+        return False, False
+    conn = getattr(impl, "_connection", None)
+    should_stop_conn = bool(getattr(impl, "_should_close_connection_on_close", False))
+    if conn is not None and (allow_connection_stop or should_stop_conn):
+        with contextlib.suppress(TimeoutError, PlaywrightError, OSError, RuntimeError):
+            if await _invoke_optional(
+                getattr(conn, "stop_async", None), timeout=max(0.1, min(timeout, 2.0))
+            ):
+                return True, True
+        transport = getattr(conn, "_transport", None)
+        with contextlib.suppress(OSError, RuntimeError):
+            if await _invoke_optional(getattr(transport, "dispose", None)):
+                return True, True
+    with contextlib.suppress(PlaywrightError, OSError, RuntimeError, TypeError):
+        if await _invoke_optional(getattr(impl, "_dispose", None)):
+            return True, False
+    return False, False
 
 
 def _kill_browser_process(browser: Any, fallback_pid: int | None = None) -> bool:
@@ -126,6 +172,8 @@ class BrowserPool:
         self._lock = asyncio.Lock()
         self._closed = False
         self._recycled_count: int = 0
+        self._reserved_slots: int = 0
+        self._playwright_reset_needed = False
 
     @property
     def pool_size(self) -> int:
@@ -141,6 +189,11 @@ class BrowserPool:
     def active_browser_count(self) -> int:
         """Return total tracked browser instances currently managed by this pool."""
         return len(self._all_browsers)
+
+    @property
+    def reserved_slot_count(self) -> int:
+        """Return capacity slots reserved by in-flight replacement or replenishment launches."""
+        return self._reserved_slots
 
     @property
     def is_closed(self) -> bool:
@@ -194,10 +247,22 @@ class BrowserPool:
             logger.error(f"Failed to initialize browser pool: {exc}")
             raise BrowserPoolError(f"Browser pool initialization failed: {exc}") from exc
 
+    async def _ensure_playwright(self) -> Playwright:
+        async with self._lock:
+            if self._playwright is None and self._playwright_reset_needed and not self._closed:
+                pw = await async_playwright().start()
+                if self._closed:
+                    await pw.stop()
+                    raise BrowserPoolError("Browser pool is closed")
+                self._playwright = pw
+                self._playwright_reset_needed = False
+            if self._playwright is None:
+                raise BrowserPoolError("Browser pool is not initialized")
+            return self._playwright
+
     async def _launch_browser(self) -> Browser:
         """Launch a single browser instance with memory limits and connect-time SSRF proxy."""
-        if self._playwright is None:
-            raise BrowserPoolError("Playwright instance is not initialized")
+        playwright = await self._ensure_playwright()
         launch_kwargs: dict[str, Any] = {
             "headless": self.config.headless,
             "args": self.config.get_launch_args(),
@@ -207,12 +272,45 @@ class BrowserPool:
                 "server": self._egress_proxy.server_url,
                 "bypass": "<-loopback>",
             }
-        return await self._playwright.chromium.launch(**launch_kwargs)
+        return await playwright.chromium.launch(**launch_kwargs)
 
-    async def _close_browser_with_timeout(self, browser: Browser) -> bool:
+    async def _teardown_hung_browser(self, browser: Browser, *, self_reserved: int) -> bool:
+        async with self._lock:
+            other_browsers = self._all_browsers - {browser}
+            other_reserved = max(0, self._reserved_slots - self_reserved)
+            allow_stop = not other_browsers and other_reserved == 0
+            current_pw = self._playwright
+            if allow_stop:
+                stopped, conn_stopped = await _teardown_browser_transport(
+                    browser,
+                    allow_connection_stop=True,
+                    timeout=self.config.close_timeout,
+                )
+                if conn_stopped and self._playwright is current_pw:
+                    self._playwright = None
+                    self._playwright_reset_needed = True
+                return stopped
+        stopped, _ = await _teardown_browser_transport(
+            browser,
+            allow_connection_stop=False,
+            timeout=self.config.close_timeout,
+        )
+        return stopped
+
+    async def _close_browser_with_timeout(
+        self,
+        browser: Browser,
+        *,
+        fallback_pid: int | None = None,
+        self_reserved: int = 0,
+    ) -> bool:
         """Close a browser gracefully within `close_timeout`, force-killing hung processes on timeout."""
         tracked_pid = self._browser_health.get(browser, {}).get("pid")
-        pid = tracked_pid if isinstance(tracked_pid, int) else _extract_browser_pid(browser)
+        pid = (
+            tracked_pid
+            if isinstance(tracked_pid, int)
+            else (fallback_pid if isinstance(fallback_pid, int) else _extract_browser_pid(browser))
+        )
         try:
             if browser.is_connected():
                 await asyncio.wait_for(browser.close(), timeout=self.config.close_timeout)
@@ -220,6 +318,8 @@ class BrowserPool:
                 return True
         except TimeoutError:
             killed = _kill_browser_process(browser, pid)
+            if not killed:
+                killed = await self._teardown_hung_browser(browser, self_reserved=self_reserved)
             logger.warning(
                 f"Browser close timed out after {self.config.close_timeout}s (force_killed={killed})"
             )
@@ -228,30 +328,62 @@ class BrowserPool:
 
         return False
 
+    def _attach_browser_locked(self, new_browser: Browser, *, enqueue: bool) -> bool:
+        if self._closed or len(self._all_browsers) >= self.config.pool_size:
+            return False
+        if enqueue:
+            try:
+                self._available_browsers.put_nowait(new_browser)
+            except asyncio.QueueFull:
+                return False
+        self._all_browsers.add(new_browser)
+        self._browser_health[new_browser] = {
+            "usage_count": 0,
+            "last_used": asyncio.get_running_loop().time(),
+            "healthy": True,
+            "pid": _extract_browser_pid(new_browser),
+        }
+        return True
+
+    async def _close_unattached_browser(self, browser: Browser) -> None:
+        try:
+            await asyncio.shield(self._close_browser_with_timeout(browser))
+        except asyncio.CancelledError:
+            pass
+
     async def _replenish_browser_if_needed(self) -> Browser | None:
-        """Launch a fresh browser when tracked pool capacity has dropped below `pool_size`."""
+        """Launch a fresh browser when tracked plus reserved capacity is below `pool_size`."""
         async with self._lock:
-            if self._closed or len(self._all_browsers) >= self.config.pool_size:
+            if self._closed or (len(self._all_browsers) + self._reserved_slots) >= (
+                self.config.pool_size
+            ):
                 return None
+            self._reserved_slots += 1
+        reserved = True
+        new_browser: Browser | None = None
+        attached = False
+        try:
             new_browser = await self._launch_browser()
-            if self._closed:
-                await self._close_browser_with_timeout(new_browser)
-                return None
-            self._all_browsers.add(new_browser)
-            self._browser_health[new_browser] = {
-                "usage_count": 0,
-                "last_used": asyncio.get_running_loop().time(),
-                "healthy": True,
-                "pid": _extract_browser_pid(new_browser),
-            }
-            logger.info("Replenished browser pool after prior replacement failure")
-            return new_browser
+            async with self._lock:
+                self._reserved_slots = max(0, self._reserved_slots - 1)
+                reserved = False
+                attached = self._attach_browser_locked(new_browser, enqueue=False)
+            if attached:
+                logger.info("Replenished browser pool after prior replacement failure")
+                return new_browser
+            return None
+        finally:
+            if reserved:
+                # Single-threaded asyncio decrement without awaiting so cancellation cannot leak slots.
+                self._reserved_slots = max(0, self._reserved_slots - 1)
+            if new_browser is not None and not attached:
+                await self._close_unattached_browser(new_browser)
 
     async def _pop_candidate_browser(self) -> Browser:
         try:
             return self._available_browsers.get_nowait()
         except asyncio.QueueEmpty:
-            if len(self._all_browsers) < self.config.pool_size:
+            if (len(self._all_browsers) + self._reserved_slots) < self.config.pool_size:
                 replenished = await self._replenish_browser_if_needed()
                 if replenished is not None:
                     return replenished
@@ -280,16 +412,20 @@ class BrowserPool:
                 logger.warning(
                     "Discarding disconnected browser on acquire and launching replacement"
                 )
-                self._all_browsers.discard(browser)
-                self._browser_health.pop(browser, None)
-                await self._close_browser_with_timeout(browser)
+                async with self._lock:
+                    self._all_browsers.discard(browser)
+                    health = self._browser_health.pop(browser, None)
+                tracked_pid = health.get("pid") if isinstance(health, dict) else None
+                await self._close_browser_with_timeout(browser, fallback_pid=tracked_pid)
                 replenished = await self._replenish_browser_if_needed()
                 if replenished is not None:
                     if await self._is_browser_healthy(replenished):
                         return self._record_browser_acquired(replenished)
-                    self._all_browsers.discard(replenished)
-                    self._browser_health.pop(replenished, None)
-                    await self._close_browser_with_timeout(replenished)
+                    async with self._lock:
+                        self._all_browsers.discard(replenished)
+                        rep_health = self._browser_health.pop(replenished, None)
+                    rep_pid = rep_health.get("pid") if isinstance(rep_health, dict) else None
+                    await self._close_browser_with_timeout(replenished, fallback_pid=rep_pid)
             raise BrowserPoolError("Unable to acquire a connected browser after replacement")
         except TimeoutError as exc:
             raise BrowserAcquireTimeoutError(
@@ -335,31 +471,42 @@ class BrowserPool:
             return False
 
     async def _replace_browser(self, old_browser: Browser) -> None:
-        """Close `old_browser` and launch a replacement instance."""
-        try:
+        """Close `old_browser` and launch a replacement while holding a reserved capacity slot."""
+        reserved = False
+        async with self._lock:
+            if old_browser not in self._all_browsers:
+                return
             self._all_browsers.discard(old_browser)
-            self._browser_health.pop(old_browser, None)
-            await self._close_browser_with_timeout(old_browser)
-
-            if self._closed:
+            health = self._browser_health.pop(old_browser, None)
+            if not self._closed:
+                self._reserved_slots += 1
+                reserved = True
+        tracked_pid = health.get("pid") if isinstance(health, dict) else None
+        new_browser: Browser | None = None
+        attached = False
+        try:
+            await self._close_browser_with_timeout(
+                old_browser, fallback_pid=tracked_pid, self_reserved=1 if reserved else 0
+            )
+            if self._closed or not reserved:
                 return
 
             new_browser = await self._launch_browser()
-            if self._closed:
-                await self._close_browser_with_timeout(new_browser)
-                return
-
-            self._all_browsers.add(new_browser)
-            self._browser_health[new_browser] = {
-                "usage_count": 0,
-                "last_used": asyncio.get_running_loop().time(),
-                "healthy": True,
-                "pid": _extract_browser_pid(new_browser),
-            }
-            await self._available_browsers.put(new_browser)
-            logger.info("Successfully replaced unhealthy browser")
+            async with self._lock:
+                self._reserved_slots = max(0, self._reserved_slots - 1)
+                reserved = False
+                attached = self._attach_browser_locked(new_browser, enqueue=True)
+            if attached:
+                logger.info("Successfully replaced unhealthy browser")
+            else:
+                logger.info("Closing surplus replacement browser without exceeding pool_size")
         except (PlaywrightError, BrowserPoolError, OSError, RuntimeError, ValueError) as exc:
             logger.error(f"Failed to replace browser: {exc}")
+        finally:
+            if reserved:
+                self._reserved_slots = max(0, self._reserved_slots - 1)
+            if new_browser is not None and not attached:
+                await self._close_unattached_browser(new_browser)
 
     async def close(self) -> None:
         """Close all browsers, stop Playwright, and shut down the loopback proxy."""

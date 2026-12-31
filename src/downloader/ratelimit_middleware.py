@@ -18,12 +18,25 @@ from fastapi.responses import JSONResponse
 from limits.aio.storage import MemoryStorage, MovingWindowSupport, RedisStorage, Storage
 from limits.aio.strategies import FixedWindowRateLimiter, MovingWindowRateLimiter, RateLimiter
 from limits.errors import ConfigurationError, StorageError
-from redis.exceptions import RedisError
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .auth import extract_request_api_key, is_auth_enabled, verify_api_key
 from .config import Settings, get_settings
 from .models.responses import ErrorResponse
+from .validation import redact_text_for_log, redact_url_for_log
+
+
+class _NoRedisError(Exception):
+    """Sentinel exception when optional `redis` extra is not installed."""
+
+
+_REDIS_ERROR: type[Exception] = _NoRedisError
+try:
+    from redis.exceptions import RedisError as _RedisError
+
+    _REDIS_ERROR = _RedisError
+except ImportError:
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +62,7 @@ def _create_aio_storage(uri: str) -> Storage:
             socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
             socket_connect_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
         )
-    raise ValueError(f"Unsupported rate-limit storage URI: {uri}")
+    raise ValueError(f"Unsupported rate-limit storage URI: {redact_url_for_log(uri)}")
 
 
 def _normalize_ip(
@@ -204,14 +217,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             self._storages[uri] = (storage, strategy)
             return strategy
         except (
-            RedisError,
+            _REDIS_ERROR,
             ConfigurationError,
             OSError,
             RuntimeError,
             ValueError,
             ImportError,
         ) as exc:
-            logger.warning(f"Failed to initialize rate-limit storage {uri}, using memory: {exc}")
+            logger.warning(
+                f"Failed to initialize rate-limit storage {redact_url_for_log(uri)}, "
+                f"using memory: {redact_text_for_log(str(exc))}"
+            )
             return self._fallback_strategy
 
     def _is_trusted_ip(self, ip_str: str) -> bool:
@@ -220,6 +236,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         except ValueError:
             return False
         return any(ip_obj in net for net in self._trusted_networks)
+
+    @staticmethod
+    def _joined_xff(headers: object) -> str:
+        getlist = getattr(headers, "getlist", None)
+        if callable(getlist):
+            raw_values = getlist("x-forwarded-for")
+        else:
+            getter = getattr(headers, "get", None)
+            single = getter("x-forwarded-for") if callable(getter) else None
+            raw_values = [single] if single is not None else []
+        return ",".join(val.strip() for val in raw_values if isinstance(val, str) and val.strip())
 
     def _resolve_client_ip(self, request: Request) -> str:
         if not (request.client and request.client.host):
@@ -238,7 +265,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         peer_ip = _normalize_ip_str(request.client.host)
         if self._is_trusted_ip(peer_ip):
-            xff = request.headers.get("x-forwarded-for")
+            xff = self._joined_xff(request.headers)
             if xff:
                 candidate = peer_ip
                 for raw_hop in reversed(xff.split(",")):
@@ -279,8 +306,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             allowed = await strategy.hit(item, bucket, client_key)
             stats = await strategy.get_window_stats(item, bucket, client_key)
             return allowed, stats
-        except (RedisError, StorageError, OSError, RuntimeError, ValueError) as exc:
-            logger.warning(f"Rate-limit backend error ({exc}); falling back to in-memory window")
+        except (_REDIS_ERROR, StorageError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning(
+                f"Rate-limit backend error ({redact_text_for_log(str(exc))}); "
+                "falling back to in-memory window"
+            )
             allowed = await self._fallback_strategy.hit(item, bucket, client_key)
             stats = await self._fallback_strategy.get_window_stats(item, bucket, client_key)
             return allowed, stats

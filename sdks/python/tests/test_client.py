@@ -155,10 +155,7 @@ def _handle_download_route(request: httpx.Request) -> httpx.Response:
         if "," in accept:
             return httpx.Response(
                 200,
-                json={
-                    "url": "https://example.com/multi",
-                    "formats": {"text": "Hello", "markdown": "# Hello"},
-                },
+                json={"text/plain": "Hello", "text/markdown": "# Hello"},
             )
         return httpx.Response(
             200,
@@ -281,7 +278,8 @@ def test_sync_client_end_to_end() -> None:
         assert cancel_res["success"] is True
 
         multi = client.download_multi("https://example.com/multi", ["text", "markdown"])
-        assert multi["formats"]["markdown"] == "# Hello"
+        assert multi["text/markdown"] == "# Hello"
+        assert "formats" not in multi
 
         with pytest.raises(APIError) as multi_err:
             client.download_multi("https://example.com/multi", ["text"])
@@ -335,7 +333,8 @@ async def test_async_client_end_to_end() -> None:
         assert history.executions[0].success is True
 
         multi = await client.download_multi("https://example.com/multi", ["text", "markdown"])
-        assert multi["formats"]["text"] == "Hello"
+        assert multi["text/plain"] == "Hello"
+        assert "formats" not in multi
 
         with pytest.raises(APIError) as multi_err:
             await client.download_multi("https://example.com/multi", ["text"])
@@ -439,7 +438,9 @@ async def test_path_segments_escaped_and_invalid_segments_rejected() -> None:
                 },
             )
         if b"/history" in request.url.raw_path:
-            return httpx.Response(200, json={"executions": [], "total": 0, "limit": 20, "offset": 0})
+            return httpx.Response(
+                200, json={"executions": [], "total": 0, "limit": 20, "offset": 0}
+            )
         if request.method == "DELETE":
             return httpx.Response(200, json={"success": True})
         return httpx.Response(

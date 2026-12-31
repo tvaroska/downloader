@@ -183,11 +183,29 @@ def _pattern_matches(pattern: str, target_path: str) -> bool:
     """Match an RFC 9309 §2.2.2 path pattern supporting `*` wildcards and trailing `$`."""
     anchored = pattern.endswith("$")
     core = pattern[:-1] if anchored else pattern
-    norm_core = _normalize_robots_path(core)
+    # Split on raw `*` before percent-decoding so `%2A` stays a literal `*`.
+    segments = [_normalize_robots_path(part) for part in re.split(r"\*+", core)]
     norm_target = _normalize_robots_path(target_path)
-    regex_body = ".*".join(re.escape(part) for part in norm_core.split("*"))
-    expr = f"^{regex_body}{'$' if anchored else ''}"
-    return re.match(expr, norm_target) is not None
+
+    if len(segments) == 1:
+        return norm_target == segments[0] if anchored else norm_target.startswith(segments[0])
+
+    first, *rest = segments
+    if not norm_target.startswith(first):
+        return False
+    pos = len(first)
+    for segment in rest[:-1]:
+        if not segment:
+            continue
+        idx = norm_target.find(segment, pos)
+        if idx == -1:
+            return False
+        pos = idx + len(segment)
+
+    last = rest[-1]
+    if anchored:
+        return True if not last else norm_target.endswith(last, pos)
+    return True if not last else norm_target.find(last, pos) != -1
 
 
 def _evaluate_robots_groups(

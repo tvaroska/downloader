@@ -101,7 +101,7 @@ Accept: text/html, text/markdown
 }
 ```
 
-When multiple formats are requested, the response is always JSON containing each succeeded format. An `"errors"` object (`{"application/pdf": "..."}`) is included only when one or more requested formats fail.
+When multiple formats are requested, the response is always UTF-8 JSON (`ensure_ascii=False`) containing each succeeded format. An `"errors"` object (`{"application/pdf": "..."}`) is included only when one or more requested formats fail. Serialized responses exceeding `CONTENT_MAX_MULTI_FORMAT_BYTES` (default `20971520` / 20 MiB) fail with `HTTP 413` (`content_too_large`) instead of truncating.
 
 ## Endpoints
 
@@ -253,7 +253,8 @@ Download and process content from any public URL with intelligent content extrac
 - `X-Original-URL`: Target URL
 - `X-Original-Content-Type`: Origin MIME type
 - `X-Content-Length`: Payload size in bytes
-- `X-Rendered-With-JS`: `true` or `false` when Playwright rendering was invoked
+- `X-Rendered-With-JS`: `true` or `false` indicating whether Playwright ran (included on HTML-derived, multi-format, PDF, and screenshot responses)
+- `X-Render-Status`: `rendered`, `not_needed`, or `unavailable` (distinguishes static HTML that did not need JavaScript from a skipped/degraded render when browser capacity was exhausted or failed)
 - `X-OCR-Applied`: `true` when Tesseract OCR extracted text from an image origin
 - `X-Trace-ID`: W3C 32-hex-char OpenTelemetry trace ID (present when `OTEL_ENABLED=true`)
 
@@ -1032,6 +1033,7 @@ Upstream `4xx` responses (including `401`, `403`, `404`, and `429`) pass through
 
 #### Graceful Shutdown & Split-Worker Errors (`503` / `504`)
 
+- **`503 Service Unavailable` (`error_type: "service_unavailable"`):** Returned with `Retry-After: 5` when browser concurrency slots or the browser pool are temporarily unavailable on explicit render, PDF, or screenshot requests.
 - **`503 Service Unavailable` (`error_type: "service_draining"`):** Returned with `Connection: close` and `Retry-After: 5` by `DrainMiddleware` once pod shutdown begins; `SIGTERM` holds `/health` at `503` for `SHUTDOWN_PRE_STOP_DELAY` (`2.0s` default) before closing listening sockets and waiting up to `SHUTDOWN_DRAIN_TIMEOUT` for in-flight requests and jobs.
 - **`504 Gateway Timeout` (`error_type: "worker_timeout"`):** Returned when `DEPLOYMENT_MODE=api` dispatches a browser render/PDF/screenshot task to a remote worker via Redis and no worker completes it within `WORKER_BROWSER_TASK_TIMEOUT` (local `POST /render` `timeout_ms` expiry returns `408 timeout_error`).
 
@@ -1298,7 +1300,7 @@ curl -H "Accept: text/markdown" \
 
 # Wait for data table to populate
 curl -H "Accept: text/html" \
-     "http://localhost:8000/https://dashboard.example.com?wait_for=#data-table"
+     "http://localhost:8000/https://dashboard.example.com?wait_for=%23data-table"
 ```
 
 **Note:** When `wait_for` is specified, `render=true` is automatically enabled.
@@ -1318,7 +1320,7 @@ curl -H "Accept: text/markdown" \
 ```bash
 # Wait for Vue component to mount
 curl -H "Accept: text/plain" \
-     "http://localhost:8000/https://vuejs.org/guide?wait_for=#main-content"
+     "http://localhost:8000/https://vuejs.org/guide?wait_for=%23main-content"
 ```
 
 #### Angular Application
@@ -1687,6 +1689,7 @@ Failed scheduled jobs are automatically retried for transient errors:
 
 | Environment Variable | Default | Description |
 |---------------------|---------|-------------|
+| `CONTENT_MAX_MULTI_FORMAT_BYTES` | `20971520` | Maximum serialized UTF-8 JSON size (20 MiB) for multi-format `Accept` responses; larger responses return `HTTP 413` (`content_too_large`) |
 | `OCR_ENABLED` | `true` | Enable Tesseract image-to-text OCR (`false` returns `503 ocr_unavailable` on `?ocr=true`) |
 | `OCR_DEFAULT_LANGUAGE` | `eng` | Default Tesseract language pack |
 | `OCR_TIMEOUT_SECONDS` | `15.0` | Timeout per OCR extraction in seconds (alias for `OCR_TIMEOUT`) |

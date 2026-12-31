@@ -180,11 +180,12 @@ class TestProcessCleanup:
         mock_browser.is_connected.return_value = True
         mock_browser.close = AsyncMock()
 
-        with patch(
-            "downloader.browser.manager.asyncio.wait_for", new_callable=AsyncMock
-        ) as mock_wait_for:
-            mock_wait_for.return_value = None
+        async def _run_immediately(coro, timeout=None):
+            return await coro
 
+        with patch(
+            "downloader.browser.manager.asyncio.wait_for", side_effect=_run_immediately
+        ) as mock_wait_for:
             await pool._close_browser_with_timeout(mock_browser)
 
             mock_wait_for.assert_called_once()

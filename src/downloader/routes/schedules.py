@@ -10,8 +10,6 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NoReturn
 
-import redis.exceptions as redis_exc
-from apscheduler.jobstores.base import JobLookupError
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
 from ..auth import get_api_key
@@ -24,8 +22,6 @@ from ..models.schedule import (
     ScheduleListResponse,
     ScheduleResponse,
 )
-from ..scheduler import SchedulerService
-from ..scheduler.cron import cron_trigger_from_unix_crontab
 from ..services.webhooks import seal_webhook_secret
 from ..validation import (
     URLValidationError,
@@ -35,7 +31,32 @@ from ..validation import (
 )
 
 if TYPE_CHECKING:
-    from ..scheduler import ScheduledJobExecutor
+    from ..scheduler import ScheduledJobExecutor, SchedulerService
+
+
+class _NoRedisError(Exception):
+    """Sentinel exception when optional `redis` extra is not installed."""
+
+
+class _NoJobLookupError(Exception):
+    """Sentinel exception when optional `apscheduler` extra is not installed."""
+
+
+_REDIS_ERROR: type[Exception] = _NoRedisError
+try:
+    from redis.exceptions import RedisError as _RedisError
+
+    _REDIS_ERROR = _RedisError
+except ImportError:
+    pass
+
+_JOB_LOOKUP_ERROR: type[Exception] = _NoJobLookupError
+try:
+    from apscheduler.jobstores.base import JobLookupError as _JobLookupError
+
+    _JOB_LOOKUP_ERROR = _JobLookupError
+except ImportError:
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +82,7 @@ def set_executor(executor: ScheduledJobExecutor | None) -> None:
         logger.info("Executor set for scheduled jobs")
 
 
-def _require_scheduler(scheduler: SchedulerDep) -> SchedulerService:
+def _require_scheduler(scheduler: SchedulerDep) -> Any:
     if scheduler is None:
         raise HTTPException(
             status_code=503,
@@ -80,13 +101,13 @@ def _raise_schedule_store_error(
     *,
     schedule_id: str | None = None,
 ) -> NoReturn:
-    if isinstance(exc, JobLookupError):
+    if isinstance(exc, _JOB_LOOKUP_ERROR):
         detail_msg = f"Schedule {schedule_id} not found" if schedule_id else "Schedule not found"
         raise HTTPException(
             status_code=404,
             detail=ErrorResponse(error=detail_msg, error_type="schedule_not_found").model_dump(),
         ) from exc
-    if isinstance(exc, (redis_exc.RedisError, OSError, TimeoutError)):
+    if isinstance(exc, (_REDIS_ERROR, OSError, TimeoutError)):
         logger.warning(f"{message} (storage unavailable): {exc}")
         raise HTTPException(
             status_code=503,
@@ -119,7 +140,7 @@ async def _schedule_run_lock(schedule_id: str, ttl_seconds: int = 50) -> AsyncIt
     acquired = False
     try:
         acquired = bool(await redis_client.set(lock_key, token, nx=True, ex=ttl_seconds))
-    except (redis_exc.RedisError, OSError, RuntimeError) as exc:
+    except (_REDIS_ERROR, OSError, RuntimeError) as exc:
         logger.warning(f"[SCHEDULE-{schedule_id}] Failed to acquire run lock: {exc}")
         yield True
         return
@@ -130,7 +151,7 @@ async def _schedule_run_lock(schedule_id: str, ttl_seconds: int = 50) -> AsyncIt
         if acquired:
             try:
                 await redis_client.eval(_RELEASE_RUN_LOCK_LUA, 1, lock_key, token)
-            except (redis_exc.RedisError, OSError, RuntimeError, AttributeError) as exc:
+            except (_REDIS_ERROR, OSError, RuntimeError, AttributeError) as exc:
                 logger.debug(f"[SCHEDULE-{schedule_id}] Run lock release skipped: {exc}")
 
 
@@ -178,7 +199,7 @@ async def scheduled_download_job(  # noqa: PLR0913
                     f"[SCHEDULE-{schedule_id}] Failed after {execution.attempt} attempts: "
                     f"{execution.error_message}"
                 )
-        except (redis_exc.RedisError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        except (_REDIS_ERROR, OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.exception(f"[SCHEDULE-{schedule_id}] Unexpected error during execution: {exc}")
 
 
@@ -277,6 +298,8 @@ async def create_schedule(
             else None
         )
         sanitized_headers = sanitize_custom_headers(schedule_data.headers)
+        from ..scheduler.cron import cron_trigger_from_unix_crontab
+
         trigger = cron_trigger_from_unix_crontab(schedule_data.cron_expression)
     except (ValueError, URLValidationError) as exc:
         raise HTTPException(
@@ -323,8 +346,8 @@ async def create_schedule(
     except HTTPException:
         raise
     except (
-        JobLookupError,
-        redis_exc.RedisError,
+        _JOB_LOOKUP_ERROR,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,
@@ -348,7 +371,7 @@ async def list_schedules(
     except HTTPException:
         raise
     except (
-        redis_exc.RedisError,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,
@@ -380,8 +403,8 @@ async def get_schedule(
     except HTTPException:
         raise
     except (
-        JobLookupError,
-        redis_exc.RedisError,
+        _JOB_LOOKUP_ERROR,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,
@@ -437,8 +460,8 @@ async def get_schedule_history(
     except HTTPException:
         raise
     except (
-        JobLookupError,
-        redis_exc.RedisError,
+        _JOB_LOOKUP_ERROR,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,
@@ -480,8 +503,8 @@ async def delete_schedule(
     except HTTPException:
         raise
     except (
-        JobLookupError,
-        redis_exc.RedisError,
+        _JOB_LOOKUP_ERROR,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,

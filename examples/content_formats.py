@@ -6,13 +6,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("API_URL", "http://localhost:8000")
+API_KEY = os.environ.get("DOWNLOADER_KEY")
 OUTPUT_DIR = Path("format_comparison")
 TIMEOUT = 45
 TEST_URL = "https://docs.python.org/3/tutorial/introduction.html"
@@ -83,6 +85,8 @@ async def request_format(
     ext = format_config.get("file_extension") or "txt"
     result = FormatResult(format_name, accept)
     headers = {"Accept": accept} if accept else {}
+    if API_KEY:
+        headers["X-API-Key"] = API_KEY
     start_time = time.time()
 
     try:

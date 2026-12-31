@@ -112,7 +112,7 @@ def _run_tesseract_sync(
         raise OCRUnavailableError(
             "OCR engine (tesseract-ocr) is not installed on this runtime."
         ) from exc
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, TypeError) as exc:
         raise OCRProcessingError(f"Invalid or unsupported image payload: {exc}") from exc
     except RuntimeError as exc:
         raise OCRProcessingError(f"OCR processing timed out or failed: {exc}") from exc

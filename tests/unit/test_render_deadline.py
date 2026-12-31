@@ -285,7 +285,7 @@ async def test_browser_session_cleanup_unroutes_and_drains_redirect_tasks_before
     mock_context.on = MagicMock()
 
     async def _unroute_all(*, behavior: str = "default") -> None:
-        assert behavior == "ignoreErrors"
+        assert behavior == "wait"
         call_order.append("unroute_all")
 
     async def _close_ctx() -> None:
@@ -409,3 +409,46 @@ async def test_post_render_timeout_ms_lengthens_navigation_and_selector_waits() 
         app.dependency_overrides.pop(get_browser_renderer, None)
         app.dependency_overrides.pop(get_robots_checker, None)
         app.dependency_overrides.pop(get_domain_throttle, None)
+
+
+@pytest.mark.unit
+async def test_screenshot_passes_timeout_ms_and_honors_downward_session_budget() -> None:
+    """`DLC-13`: `generate_screenshot` forwards `timeout` and shrinks `session_budget` below default."""
+    from unittest.mock import patch
+
+    mock_page = AsyncMock()
+    mock_page.url = "https://example.com"
+    mock_page.goto = AsyncMock(return_value=AsyncMock(status=200, request=None))
+    mock_page.wait_for_load_state = AsyncMock()
+    mock_page.query_selector_all = AsyncMock(return_value=[])
+    mock_page.screenshot = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nok")
+
+    mock_context = AsyncMock()
+    mock_context.new_page = AsyncMock(return_value=mock_page)
+    mock_context.route = AsyncMock()
+    mock_context.on = MagicMock()
+    mock_context.close = AsyncMock()
+
+    mock_pool = MagicMock()
+    mock_pool.get_browser = AsyncMock(return_value=MagicMock())
+    mock_pool.create_context = AsyncMock(return_value=mock_context)
+    mock_pool.release_browser = AsyncMock()
+
+    gen = PlaywrightPDFGenerator(pool_size=1, page_load_timeout=30_000, idle_timeout=0.0)
+    gen.pool = mock_pool
+
+    captured_budgets: list[float | None] = []
+
+    class _SpySession(BrowserSession):
+        def __init__(self, *args, **kwargs) -> None:
+            captured_budgets.append(kwargs.get("timeout_seconds"))
+            super().__init__(*args, **kwargs)
+
+    with patch("downloader.pdf_generator.BrowserSession", _SpySession):
+        await gen.generate_screenshot("https://example.com", {"timeout": 2000})
+        await gen.generate_screenshot("https://example.com", {"timeout": 60000})
+
+    assert mock_page.screenshot.await_args_list[0].kwargs["timeout"] == 2000
+    assert mock_page.screenshot.await_args_list[1].kwargs["timeout"] == 60000
+    assert captured_budgets[0] is not None and captured_budgets[0] < 15.0
+    assert captured_budgets[1] is not None and captured_budgets[1] >= 130.0

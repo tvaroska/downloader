@@ -16,7 +16,7 @@ uv pip install ./sdks/python
 import os
 from downloader_sdk import BrowserAction, DownloaderClient
 
-with DownloaderClient("http://localhost:8000", api_key=os.environ["DOWNLOADER_KEY"]) as client:
+with DownloaderClient("http://localhost:8000", api_key=os.environ.get("DOWNLOADER_KEY")) as client:
     # Markdown download
     page = client.download("https://example.com", format="markdown")
     print(page.text)

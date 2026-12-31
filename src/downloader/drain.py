@@ -12,9 +12,8 @@ from contextlib import asynccontextmanager
 from types import FrameType
 from typing import Any
 
-from fastapi import Request, Response
 from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .models.responses import ErrorResponse
 
@@ -102,17 +101,27 @@ class DrainCoordinator:
             return False
 
 
-class DrainMiddleware(BaseHTTPMiddleware):
-    """Rejects new work with HTTP 503 during shutdown while tracking in-flight requests."""
+class DrainMiddleware:
+    """Pure ASGI middleware rejecting new work with 503 while tracking through final body byte."""
 
-    async def dispatch(self, request: Request, call_next: Callable[..., Any]) -> Response:
-        coordinator: DrainCoordinator | None = getattr(request.app.state, "drain_coordinator", None)
-        if coordinator is None or request.url.path in _DRAIN_EXEMPT_PATHS:
-            exempt_resp: Response = await call_next(request)
-            return exempt_resp
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        app_obj = scope.get("app")
+        state = getattr(app_obj, "state", None)
+        coordinator: DrainCoordinator | None = getattr(state, "drain_coordinator", None)
+        path = str(scope.get("path", ""))
+        if coordinator is None or path in _DRAIN_EXEMPT_PATHS:
+            await self.app(scope, receive, send)
+            return
 
         if coordinator.is_draining:
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=503,
                 content={
                     "detail": ErrorResponse(
@@ -122,10 +131,11 @@ class DrainMiddleware(BaseHTTPMiddleware):
                 },
                 headers={"Connection": "close", "Retry-After": "5"},
             )
+            await response(scope, receive, send)
+            return
 
         async with coordinator.track_request():
-            tracked_resp: Response = await call_next(request)
-            return tracked_resp
+            await self.app(scope, receive, send)
 
 
 def _restore_sigterm_handler(expected: Any, prev_handler: Any) -> None:

@@ -37,6 +37,78 @@ def test_python_sdk_suite_passes() -> None:
 
 
 @pytest.mark.smoke
+async def test_python_sdk_replays_real_flat_mime_and_partial_failure_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`M0-14`/`QA-3`: Retained Python SDK parses real flat MIME success and partial-failure maps."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    import httpx
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "sdks/python/src"))
+    from downloader_sdk import AsyncDownloaderClient, DownloaderClient
+
+    from downloader.models.responses import ResponseMetadata
+    from downloader.ports import BrowserRenderer, PDFGeneratorError
+    from downloader.services.content_processor import ConversionDeps
+    from downloader.services.multi_format import MultiFormatRequest, convert_multiple_formats
+
+    html = (
+        b'<html><head><meta property="og:title" content="T">'
+        b'<meta property="og:description" content="D"></head>'
+        b"<body><main><h1>Hello</h1><p>World</p></main></body></html>"
+    )
+    meta: ResponseMetadata = {
+        "url": "https://example.com/doc",
+        "status_code": 200,
+        "content_type": "text/html; charset=utf-8",
+        "size": len(html),
+        "headers": {"content-type": "text/html; charset=utf-8"},
+        "http_version": "HTTP/1.1",
+        "connection_reused": False,
+    }
+    renderer = MagicMock(spec=BrowserRenderer)
+    renderer.render_pdf = AsyncMock(side_effect=PDFGeneratorError("pdf boom"))
+    ok_res = await convert_multiple_formats(
+        MultiFormatRequest(
+            url="https://example.com/doc",
+            formats=["text", "markdown"],
+            content=html,
+            metadata=meta,
+        ),
+        ConversionDeps(renderer=renderer),
+    )
+    partial_res = await convert_multiple_formats(
+        MultiFormatRequest(
+            url="https://example.com/doc",
+            formats=["markdown", "pdf"],
+            content=html,
+            metadata=meta,
+        ),
+        ConversionDeps(renderer=renderer),
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        payload = partial_res.body if "partial" in request.url.path else ok_res.body
+        return httpx.Response(200, content=payload, headers={"content-type": "application/json"})
+
+    with DownloaderClient("http://test.local", transport=httpx.MockTransport(_handler)) as client:
+        ok_map = client.download_multi("https://example.com/ok", ["text", "markdown"])
+        assert "formats" not in ok_map
+        assert "Hello" in ok_map["text/plain"]
+        assert "# Hello" in ok_map["text/markdown"]
+        partial_map = client.download_multi("https://example.com/partial", ["markdown", "pdf"])
+        assert "# Hello" in partial_map["text/markdown"]
+        assert "application/pdf" in partial_map["errors"]
+
+    async with AsyncDownloaderClient(
+        "http://test.local", transport=httpx.MockTransport(_handler)
+    ) as aclient:
+        a_partial = await aclient.download_multi("https://example.com/partial", ["markdown", "pdf"])
+        assert "application/pdf" in a_partial["errors"]
+
+
+@pytest.mark.smoke
 def test_javascript_sdk_suite_passes_without_untracked_build() -> None:
     if os.environ.get("CLOUDBUILD_PYTHON_ONLY") == "1":
         pytest.skip("JS SDK suite runs in dedicated sdk-js-tests Cloud Build step")
@@ -112,7 +184,7 @@ def test_go_sdk_gofmt_vet_and_race_suite_pass() -> None:
     assert vet_proc.returncode == 0, f"go vet failed:\n{vet_proc.stdout}\n{vet_proc.stderr}"
 
     test_proc = subprocess.run(
-        [go_bin, "test", "-race", "./..."],
+        [go_bin, "test", "-count=1", "-race", "./..."],
         cwd=go_dir,
         env=env,
         capture_output=True,

@@ -238,6 +238,12 @@ class MetricsCollector:
                 "# HELP html_rendering_failures_total Total failed HTML renders",
                 "# TYPE html_rendering_failures_total counter",
                 f"html_rendering_failures_total {int(self._counters.get('html_rendering_failures_total', 0))}",
+                "# HELP html_rendering_skipped_total Total HTML renders needed but skipped or degraded",
+                "# TYPE html_rendering_skipped_total counter",
+                f"html_rendering_skipped_total {int(self._counters.get('html_rendering_skipped_total', 0))}",
+                "# HELP multi_format_partial_conversions_total Total multi-format responses with partial errors",
+                "# TYPE multi_format_partial_conversions_total counter",
+                f"multi_format_partial_conversions_total {int(self._counters.get('multi_format_partial_conversions_total', 0))}",
                 "# HELP html_rendering_duration_seconds HTML rendering duration histogram",
                 "# TYPE html_rendering_duration_seconds histogram",
             ]
@@ -404,6 +410,14 @@ def record_html_rendering_duration(duration_seconds: float) -> None:
 
 def record_html_rendering_failure() -> None:
     increment_counter("html_rendering_failures_total")
+
+
+def record_html_rendering_skipped() -> None:
+    increment_counter("html_rendering_skipped_total")
+
+
+def record_multi_format_partial_conversion() -> None:
+    increment_counter("multi_format_partial_conversions_total")
 
 
 def record_html_rendering_success(original_size: int, rendered_size: int) -> None:

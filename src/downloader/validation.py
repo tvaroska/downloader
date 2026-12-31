@@ -33,6 +33,7 @@ _OCTET_RE = re.compile(r"(0x[0-9a-f]+|0[0-7]*|[1-9]\d*)")
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _CLOUD_METADATA_IPS = frozenset({"169.254.169.254", "fd00:ec2::254", "100.100.100.200"})
 _CLOUD_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata", "instance-data"})
+_URL_IN_TEXT_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>)\]]+")
 
 
 class URLValidationError(Exception):
@@ -116,22 +117,49 @@ def canonical_host(domain_or_url: str) -> str:
 
 
 def redact_url_for_log(url: str) -> str:
-    """Strip userinfo credentials from a URL before logging."""
+    """Strip userinfo credentials, query, and fragment from a URL before logging."""
+    stripped = url.strip()
+    if not stripped:
+        return url
     try:
-        parsed = urlsplit(url)
+        parsed = urlsplit(stripped)
     except ValueError:
         return "<invalid-url>"
+    has_scheme = "://" in stripped
+    if not parsed.hostname and not has_scheme:
+        try:
+            parsed = urlsplit(f"http://{stripped}")
+        except ValueError:
+            return "<invalid-url>"
     if not parsed.hostname:
-        return url
+        if has_scheme and parsed.scheme:
+            return f"{parsed.scheme.lower()}://{parsed.path}"
+        base = stripped.split("?", 1)[0].split("#", 1)[0]
+        return "<redacted>" if "@" in base else base
     scheme = (parsed.scheme or "http").lower()
     try:
         port = parsed.port
     except ValueError:
         port = None
-    eff_port = port if port is not None else (443 if scheme == "https" else 80)
-    origin = format_origin_url(scheme, parsed.hostname.rstrip(".").lower(), eff_port)
+    host = parsed.hostname.rstrip(".").lower()
+    if scheme in {"http", "https"}:
+        eff_port = port if port is not None else (443 if scheme == "https" else 80)
+        origin = format_origin_url(scheme, host, eff_port)
+    else:
+        host_part = f"[{host}]" if ":" in host else host
+        origin = f"{scheme}://{host_part}:{port}" if port is not None else f"{scheme}://{host_part}"
     path = parsed.path or "/"
     return f"{origin}{path}"
+
+
+def redact_text_for_log(text: str) -> str:
+    """Redact credentials, queries, and fragments from embedded URLs inside free-form log text."""
+    if not text:
+        return text
+    redacted = _URL_IN_TEXT_RE.sub(lambda m: redact_url_for_log(m.group(0)), text)
+    if "@" in redacted and " " not in redacted:
+        return "<redacted>"
+    return redacted
 
 
 def _encode_ascii_host(raw_host: str) -> str:

@@ -8,14 +8,28 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-import redis.exceptions as redis_exc
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .metrics import get_metrics_collector
 from .telemetry import get_current_trace_context
 
+
+class _NoRedisError(Exception):
+    """Sentinel exception when optional `redis` extra is not installed."""
+
+
+_REDIS_ERROR: type[Exception] = _NoRedisError
+try:
+    from redis.exceptions import RedisError as _RedisError
+
+    _REDIS_ERROR = _RedisError
+except ImportError:
+    pass
+
 logger = logging.getLogger(__name__)
+
+_ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
 _EXACT_METRIC_PATHS = frozenset(
     {
@@ -45,7 +59,8 @@ class MetricsMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable[..., Any]) -> Response:
         start_time = time.perf_counter()
-        method = request.method
+        raw_method = request.method.upper()
+        method = raw_method if raw_method in _ALLOWED_HTTP_METHODS else "OTHER"
         normalized_path = self._normalize_path(request.url.path)
 
         try:
@@ -161,7 +176,7 @@ class SystemMetricsCollector:
                             self.collector.set_gauge(f"redis_{key}", stats[key])
                 else:
                     self.collector.set_gauge("redis_status", 0)
-        except (redis_exc.RedisError, OSError, RuntimeError, TypeError):
+        except (_REDIS_ERROR, OSError, RuntimeError, TypeError):
             self.collector.set_gauge("redis_status", 0)
 
     async def _collect_pdf_pool_metrics(self) -> None:

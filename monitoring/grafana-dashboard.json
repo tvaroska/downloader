@@ -200,7 +200,7 @@
         "type": "piechart",
         "targets": [
           {
-            "expr": "downloader_requests_total",
+            "expr": "downloader_requests_by_status_total",
             "legendFormat": "{{status}}"
           }
         ],

@@ -38,6 +38,8 @@ from ..validation import (
     EgressPolicy,
     SSRFProtectionError,
     URLValidationError,
+    redact_text_for_log,
+    redact_url_for_log,
 )
 from .session import (
     BrowserSession,
@@ -124,10 +126,16 @@ async def convert_content_with_playwright_fallback(  # noqa: PLR0913
     ):
         raise
     except (PlaywrightTimeoutError, TimeoutError) as exc:
-        logger.debug(f"Playwright {output_format} fallback timed out for {url}: {exc}")
+        logger.debug(
+            f"Playwright {output_format} fallback timed out for {redact_url_for_log(url)}: "
+            f"{redact_text_for_log(str(exc))}"
+        )
         raise RenderTimeoutError(f"Playwright {output_format} render timed out: {exc}") from exc
     except (PlaywrightError, BrowserPoolError, RuntimeError, OSError) as exc:
-        logger.debug(f"Playwright {output_format} fallback failed for {url}: {exc}")
+        logger.debug(
+            f"Playwright {output_format} fallback failed for {redact_url_for_log(url)}: "
+            f"{redact_text_for_log(str(exc))}"
+        )
         raise PDFGeneratorError(f"Playwright {output_format} render failed: {exc}") from exc
 
 
@@ -153,8 +161,9 @@ async def render_html_with_playwright(  # noqa: PLR0913
     )
     tracer = get_tracer(__name__)
 
+    safe_url = redact_url_for_log(url)
     with tracer.start_as_current_span("playwright.render_html") as span:
-        span.set_attribute("http.url", url)
+        span.set_attribute("http.url", safe_url)
         try:
             session = BrowserSession(
                 active_gen,
@@ -189,7 +198,7 @@ async def render_html_with_playwright(  # noqa: PLR0913
                     egress_policy=egress_policy,
                 )
                 span.set_attribute("html.bytes", len(html_bytes))
-                logger.info(f"Rendered HTML extracted ({len(html_bytes)} bytes) from {url}")
+                logger.info(f"Rendered HTML extracted ({len(html_bytes)} bytes) from {safe_url}")
                 return html_bytes
         except (
             SelectorTimeoutError,
@@ -203,10 +212,14 @@ async def render_html_with_playwright(  # noqa: PLR0913
         ):
             raise
         except (PlaywrightTimeoutError, TimeoutError) as exc:
-            logger.debug(f"Playwright HTML render timed out for {url}: {exc}")
+            logger.debug(
+                f"Playwright HTML render timed out for {safe_url}: {redact_text_for_log(str(exc))}"
+            )
             raise RenderTimeoutError(f"Playwright HTML render timed out: {exc}") from exc
         except (PlaywrightError, BrowserPoolError, RuntimeError, OSError) as exc:
-            logger.debug(f"Playwright HTML rendering failed for {url}: {exc}")
+            logger.debug(
+                f"Playwright HTML rendering failed for {safe_url}: {redact_text_for_log(str(exc))}"
+            )
             raise PDFGeneratorError(f"Playwright HTML rendering failed: {exc}") from exc
 
 
@@ -238,7 +251,9 @@ class LocalBrowserRenderer:
             yield
             return
         if self.pdf_semaphore.locked():
-            logger.warning(f"Browser rendering at capacity, rejecting request for: {url}")
+            logger.warning(
+                f"Browser rendering at capacity, rejecting request for: {redact_url_for_log(url)}"
+            )
             raise BrowserCapacityError(
                 "Browser rendering service temporarily unavailable. Please try again later."
             )
@@ -261,11 +276,17 @@ class LocalBrowserRenderer:
             return
         if self.pdf_semaphore.locked():
             if fail_fast:
-                logger.warning(f"Browser rendering at capacity, rejecting request for: {url}")
+                logger.warning(
+                    f"Browser rendering at capacity, rejecting request for: "
+                    f"{redact_url_for_log(url)}"
+                )
                 raise BrowserCapacityError(
                     "Browser rendering service temporarily unavailable. Please try again later."
                 )
-            logger.info(f"Browser semaphore saturated, skipping auto-render fallback for {url}")
+            logger.info(
+                f"Browser semaphore saturated, skipping auto-render fallback for "
+                f"{redact_url_for_log(url)}"
+            )
             yield False
             return
         async with self.pdf_semaphore:
@@ -303,7 +324,10 @@ class LocalBrowserRenderer:
             except (BrowserCapacityError, BrowserPoolError) as exc:
                 if fail_fast:
                     raise
-                logger.warning(f"Browser pool unavailable for auto-render of {url}: {exc}")
+                logger.warning(
+                    f"Browser pool unavailable for auto-render of {redact_url_for_log(url)}: "
+                    f"{redact_text_for_log(str(exc))}"
+                )
                 return None
 
     async def convert_fallback(
@@ -328,7 +352,10 @@ class LocalBrowserRenderer:
                     **kwargs,
                 )
             except (BrowserCapacityError, BrowserPoolError) as exc:
-                logger.warning(f"Browser pool unavailable for auto-fallback of {url}: {exc}")
+                logger.warning(
+                    f"Browser pool unavailable for auto-fallback of {redact_url_for_log(url)}: "
+                    f"{redact_text_for_log(str(exc))}"
+                )
                 return None
 
     async def render_pdf(

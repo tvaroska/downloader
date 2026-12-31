@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import statistics
 import time
 from datetime import datetime
@@ -13,7 +14,8 @@ from typing import Any
 
 import httpx
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("API_URL", "http://localhost:8000")
+API_KEY = os.environ.get("DOWNLOADER_KEY")
 OUTPUT_DIR = Path("pdf_outputs")
 CONCURRENT_REQUESTS = 10
 REQUEST_TIMEOUT = 60
@@ -132,7 +134,8 @@ async def generate_pdf_request(
 async def run_concurrent_pdf_test() -> list[PDFRequestResult]:
     limits = httpx.Limits(max_keepalive_connections=20, max_connections=100)
     timeout = httpx.Timeout(REQUEST_TIMEOUT)
-    async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
+    headers = {"X-API-Key": API_KEY} if API_KEY else {}
+    async with httpx.AsyncClient(limits=limits, timeout=timeout, headers=headers) as client:
         tasks = [
             generate_pdf_request(client, TEST_URLS[i % len(TEST_URLS)], i + 1)
             for i in range(CONCURRENT_REQUESTS)

@@ -30,7 +30,6 @@ from ..services.content_processor import (
     HTTPFallbackFetcher,
     OutputFormat,
     convert,
-    parse_accept_header,
     parse_accept_headers,
 )
 from ..services.multi_format import MultiFormatRequest, convert_multiple_formats
@@ -112,7 +111,8 @@ def _parse_query_options(
 
 
 def _resolve_single_format(
-    accept: str | None,
+    formats: list[str],
+    has_accept_header: bool,
     output: Literal["screenshot", "pdf"] | None,
     screenshot_format: Literal["png", "jpeg"],
     force_ocr: bool,
@@ -121,7 +121,12 @@ def _resolve_single_format(
         return "pdf", screenshot_format
     if output == "screenshot":
         return "screenshot", screenshot_format
-    negotiated = parse_accept_header(accept)
+    if formats:
+        negotiated = formats[0]
+    elif has_accept_header:
+        negotiated = "raw"
+    else:
+        negotiated = "text"
     if force_ocr and negotiated not in {"text", "markdown", "html"}:
         negotiated = "text"
     shot_fmt: Literal["png", "jpeg"] = (
@@ -172,6 +177,8 @@ async def _execute_download(
     params: _ParsedDownloadParams,
     output: Literal["screenshot", "pdf"] | None,
     deps: ConversionDeps,
+    *,
+    max_multi_format_bytes: int | None = None,
 ) -> ConversionResult:
     if output is None and len(params.formats) > 1:
         multi_req = MultiFormatRequest(
@@ -184,6 +191,7 @@ async def _execute_download(
             screenshot_format=params.screenshot_format,
             force_ocr=params.force_ocr,
             ocr_language=params.ocr_language,
+            max_response_bytes=max_multi_format_bytes,
         )
         return await convert_multiple_formats(multi_req, deps)
 
@@ -277,8 +285,13 @@ async def download_url(  # noqa: PLR0913
             )
             await domain_throttle.wait_if_needed(canonical_host(validated_url), crawl_delay)
 
-        formats = parse_accept_headers(request.headers.getlist("accept"))
-        format_type, shot_fmt = _resolve_single_format(accept, output, screenshot_format, ocr)
+        raw_accept_headers = [val for val in request.headers.getlist("accept") if val.strip()]
+        if not raw_accept_headers and accept:
+            raw_accept_headers = [accept]
+        formats = parse_accept_headers(raw_accept_headers)
+        format_type, shot_fmt = _resolve_single_format(
+            formats, bool(raw_accept_headers), output, screenshot_format, ocr
+        )
         params = _ParsedDownloadParams(
             validated_url=validated_url,
             formats=formats,
@@ -295,7 +308,12 @@ async def download_url(  # noqa: PLR0913
             renderer=renderer,
             http_fetcher=_build_http_fetcher(http_client, validated_url, formats, format_type),
         )
-        result = await _execute_download(params, output, deps)
+        result = await _execute_download(
+            params,
+            output,
+            deps,
+            max_multi_format_bytes=active_settings.content.max_multi_format_response_bytes,
+        )
         headers = dict(result.headers)
         if "X-Original-URL" in headers:
             headers["X-Original-URL"] = sanitize_original_url_header(headers["X-Original-URL"])

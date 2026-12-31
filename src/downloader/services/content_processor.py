@@ -26,6 +26,7 @@ from ..metrics import (
     record_html_rendering_detection,
     record_html_rendering_duration,
     record_html_rendering_failure,
+    record_html_rendering_skipped,
     record_html_rendering_success,
 )
 from ..models.browser_actions import BrowserAction, BrowserActionError
@@ -42,8 +43,13 @@ from ..ports import (
     SelectorTimeoutError,
     UnsupportedMediaTypeError,
 )
-from ..validation import URLValidationError
-from .content_negotiation import format_to_mime_type, parse_accept_header, parse_accept_headers
+from ..validation import URLValidationError, redact_text_for_log, redact_url_for_log
+from .content_negotiation import (
+    format_to_mime_type,
+    parse_accept_header,
+    parse_accept_headers,
+    sanitize_original_url_header,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,12 +77,15 @@ OutputFormat = Literal[
     "raw",
 ]
 
+RenderStatus = Literal["rendered", "not_needed", "unavailable"]
+
 __all__ = [
     "ConversionDeps",
     "ConversionRequest",
     "ConversionResult",
     "HTTPFallbackFetcher",
     "OutputFormat",
+    "RenderStatus",
     "convert",
     "format_to_mime_type",
     "parse_accept_header",
@@ -103,6 +112,7 @@ class ConversionRequest:
     metadata: ResponseMetadata | None = None
     already_rendered: bool = False
     degraded_force_render: bool = False
+    skip_auto_render: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,6 +132,7 @@ class ConversionResult:
     headers: dict[str, str]
     original_content_type: str
     rendered_with_js: bool | None = None
+    render_status: RenderStatus | None = None
 
     @property
     def text(self) -> str:
@@ -135,6 +146,7 @@ class _HeaderSpec:
     original_size: int | None = None
     content_length: int | None = None
     rendered_with_js: bool | None = None
+    render_status: RenderStatus | None = None
     ocr_applied: bool = False
     ocr_language: str | None = None
     content_disposition: str | None = None
@@ -155,7 +167,8 @@ def _sanitize_header_value(value: str) -> str:
 
 def _build_conversion_headers(spec: _HeaderSpec) -> dict[str, str]:
     """Construct canonical `X-Original-*` and content metadata headers in one place."""
-    headers: dict[str, str] = {"X-Original-URL": _sanitize_header_value(spec.original_url)}
+    clean_url = spec.original_url.replace("\r", "").replace("\n", "").replace("\x00", "")
+    headers: dict[str, str] = {"X-Original-URL": sanitize_original_url_header(clean_url)}
     if spec.original_content_type is not None:
         headers["X-Original-Content-Type"] = _sanitize_header_value(spec.original_content_type)
     if spec.original_size is not None:
@@ -164,6 +177,8 @@ def _build_conversion_headers(spec: _HeaderSpec) -> dict[str, str]:
         headers["Content-Length"] = str(spec.content_length)
     if spec.rendered_with_js is not None:
         headers["X-Rendered-With-JS"] = "true" if spec.rendered_with_js else "false"
+    if spec.render_status is not None:
+        headers["X-Render-Status"] = spec.render_status
     if spec.ocr_applied:
         headers["X-OCR-Applied"] = "true"
         if spec.ocr_language:
@@ -197,6 +212,7 @@ def _make_result(
         headers=_build_conversion_headers(header_spec),
         original_content_type=original_content_type,
         rendered_with_js=header_spec.rendered_with_js,
+        render_status=header_spec.render_status,
     )
 
 
@@ -259,6 +275,8 @@ async def _convert_pdf(req: ConversionRequest, deps: ConversionDeps) -> Conversi
             original_url=orig_url,
             original_content_type=orig_ct,
             content_length=len(pdf_bytes),
+            rendered_with_js=True,
+            render_status="rendered",
             content_disposition='inline; filename="download.pdf"',
         ),
         original_content_type=orig_ct,
@@ -290,6 +308,8 @@ async def _convert_screenshot(req: ConversionRequest, deps: ConversionDeps) -> C
             original_url=orig_url,
             original_content_type=orig_ct,
             content_length=len(img_bytes),
+            rendered_with_js=True,
+            render_status="rendered",
             content_disposition=f'inline; filename="screenshot.{ext}"',
         ),
         original_content_type=orig_ct,
@@ -369,6 +389,7 @@ def _text_result_from_meta(
     meta: tuple[str, str, int],
     *,
     rendered_with_js: bool | None,
+    render_status: RenderStatus | None = None,
 ) -> ConversionResult:
     orig_url, orig_ct, orig_size = meta
     return _make_result(
@@ -379,6 +400,7 @@ def _text_result_from_meta(
             original_content_type=orig_ct,
             original_size=orig_size,
             rendered_with_js=rendered_with_js,
+            render_status=render_status,
         ),
         original_content_type=orig_ct,
     )
@@ -405,7 +427,9 @@ async def _force_render_text_or_markdown(
         converted = await run_in_html_executor(
             convert_content, rendered_html, "text/html; charset=utf-8", fmt
         )
-        return _text_result_from_meta(converted, media_type, meta, rendered_with_js=True)
+        return _text_result_from_meta(
+            converted, media_type, meta, rendered_with_js=True, render_status="rendered"
+        )
     except (
         SelectorTimeoutError,
         BrowserActionError,
@@ -419,8 +443,12 @@ async def _force_render_text_or_markdown(
     ):
         raise
     except (PDFGeneratorError, BrowserPoolError, RuntimeError, OSError, TimeoutError) as exc:
-        logger.error(f"Playwright {fmt} rendering failed for {req.url}: {exc}")
+        logger.error(
+            f"Playwright {fmt} rendering failed for {redact_url_for_log(req.url)}: "
+            f"{redact_text_for_log(str(exc))}"
+        )
         record_html_rendering_failure()
+        record_html_rendering_skipped()
         if req.content is None and deps.http_fetcher is None:
             raise
         content, metadata = await _require_http_payload(req, deps)
@@ -428,7 +456,9 @@ async def _force_render_text_or_markdown(
             convert_content, content, metadata["content_type"], fmt
         )
         meta = (metadata["url"], metadata["content_type"], metadata["size"])
-        return _text_result_from_meta(converted, media_type, meta, rendered_with_js=False)
+        return _text_result_from_meta(
+            converted, media_type, meta, rendered_with_js=False, render_status="unavailable"
+        )
 
 
 async def _try_auto_fallback_text_or_markdown(
@@ -437,15 +467,18 @@ async def _try_auto_fallback_text_or_markdown(
     content: bytes,
     content_type: str,
     fmt: Literal["text", "markdown"],
-) -> str | None:
-    if req.force_render or "html" not in content_type.lower():
-        return None
+) -> tuple[str | None, bool]:
+    if req.force_render or req.skip_auto_render or "html" not in content_type.lower():
+        return None, False
     if not await run_in_html_executor(
         should_use_playwright_for_html, req.url, content, content_type
     ):
-        return None
+        return None, False
     try:
-        return await deps.renderer.convert_fallback(req.url, fmt)
+        rendered = await deps.renderer.convert_fallback(req.url, fmt)
+        if rendered is None:
+            record_html_rendering_skipped()
+        return rendered, True
     except (
         URLValidationError,
         RobotsDisallowedError,
@@ -462,8 +495,12 @@ async def _try_auto_fallback_text_or_markdown(
         OSError,
         TimeoutError,
     ) as exc:
-        logger.warning(f"Playwright {fmt} auto-fallback failed for {req.url}: {exc}")
-        return None
+        logger.warning(
+            f"Playwright {fmt} auto-fallback failed for {redact_url_for_log(req.url)}: "
+            f"{redact_text_for_log(str(exc))}"
+        )
+        record_html_rendering_skipped()
+        return None, True
 
 
 async def _convert_text_or_markdown(
@@ -481,7 +518,9 @@ async def _convert_text_or_markdown(
         converted = await run_in_html_executor(
             convert_content, req.content, "text/html; charset=utf-8", fmt
         )
-        return _text_result_from_meta(converted, media_type, meta, rendered_with_js=True)
+        return _text_result_from_meta(
+            converted, media_type, meta, rendered_with_js=True, render_status="rendered"
+        )
 
     if req.degraded_force_render and not req.force_ocr:
         content, metadata = await _require_http_payload(req, deps)
@@ -489,7 +528,9 @@ async def _convert_text_or_markdown(
             convert_content, content, metadata["content_type"], fmt
         )
         meta = (metadata["url"], metadata["content_type"], metadata["size"])
-        return _text_result_from_meta(converted, media_type, meta, rendered_with_js=False)
+        return _text_result_from_meta(
+            converted, media_type, meta, rendered_with_js=False, render_status="unavailable"
+        )
 
     if (
         req.force_render
@@ -507,19 +548,28 @@ async def _convert_text_or_markdown(
         return ocr_res
 
     is_html = "html" in metadata["content_type"].lower()
-    fallback = await _try_auto_fallback_text_or_markdown(
+    fallback, attempted_render = await _try_auto_fallback_text_or_markdown(
         req, deps, content, metadata["content_type"], fmt
     )
     if fallback is not None:
         final_text = fallback
         rendered_flag: bool | None = True
+        render_status: RenderStatus | None = "rendered"
     else:
         final_text = await run_in_html_executor(
             convert_content, content, metadata["content_type"], fmt
         )
         rendered_flag = False if (req.force_render or is_html) else None
+        if attempted_render:
+            render_status = "unavailable"
+        elif is_html:
+            render_status = "not_needed"
+        else:
+            render_status = None
     meta = (metadata["url"], metadata["content_type"], metadata["size"])
-    return _text_result_from_meta(final_text, media_type, meta, rendered_with_js=rendered_flag)
+    return _text_result_from_meta(
+        final_text, media_type, meta, rendered_with_js=rendered_flag, render_status=render_status
+    )
 
 
 def _static_html_result(
@@ -527,6 +577,7 @@ def _static_html_result(
     metadata: ResponseMetadata,
     *,
     rendered_with_js: bool,
+    render_status: RenderStatus | None = None,
 ) -> ConversionResult:
     if not is_text_convertible_content_type(
         metadata["content_type"],
@@ -551,6 +602,7 @@ def _static_html_result(
             original_content_type=metadata["content_type"],
             original_size=metadata["size"],
             rendered_with_js=rendered_with_js,
+            render_status=render_status,
         ),
         original_content_type=metadata["content_type"],
     )
@@ -566,6 +618,7 @@ def _rendered_html_result(body: bytes, meta: tuple[str, str, int]) -> Conversion
             original_content_type=orig_ct,
             original_size=orig_size,
             rendered_with_js=True,
+            render_status="rendered",
         ),
         original_content_type=orig_ct,
     )
@@ -596,12 +649,72 @@ async def _force_render_html(req: ConversionRequest, deps: ConversionDeps) -> Co
     ):
         raise
     except (PDFGeneratorError, BrowserPoolError, RuntimeError, OSError, TimeoutError) as exc:
-        logger.error(f"Playwright HTML rendering failed for {req.url}: {exc}")
+        logger.error(
+            f"Playwright HTML rendering failed for {redact_url_for_log(req.url)}: "
+            f"{redact_text_for_log(str(exc))}"
+        )
         record_html_rendering_failure()
+        record_html_rendering_skipped()
         if req.content is None and deps.http_fetcher is None:
             raise
         content, metadata = await _require_http_payload(req, deps)
-        return _static_html_result(content, metadata, rendered_with_js=False)
+        return _static_html_result(
+            content, metadata, rendered_with_js=False, render_status="unavailable"
+        )
+
+
+async def _auto_render_html_if_needed(
+    req: ConversionRequest,
+    deps: ConversionDeps,
+    content: bytes,
+    metadata: ResponseMetadata,
+) -> ConversionResult | None:
+    if not (
+        not req.force_render
+        and not req.skip_auto_render
+        and await run_in_html_executor(
+            should_use_playwright_for_html, req.url, content, metadata["content_type"]
+        )
+    ):
+        return None
+    try:
+        rendered = await render_html_with_metrics(
+            deps.renderer,
+            req.url,
+            wait_for_selector=req.wait_for_selector,
+            raw_size_hint=len(content),
+            fail_fast=False,
+        )
+        if rendered is not None:
+            meta = (metadata["url"], metadata["content_type"], metadata["size"])
+            return _rendered_html_result(rendered, meta)
+        record_html_rendering_skipped()
+    except (
+        SelectorTimeoutError,
+        URLValidationError,
+        RobotsDisallowedError,
+        CrawlDelayExceededError,
+        ContentTooLargeError,
+    ):
+        raise
+    except (
+        PDFGeneratorError,
+        BrowserCapacityError,
+        BrowserPoolError,
+        RuntimeError,
+        OSError,
+        TimeoutError,
+    ) as exc:
+        logger.warning(
+            f"Auto-detected Playwright HTML rendering failed for "
+            f"{redact_url_for_log(req.url)}, serving static HTML: "
+            f"{redact_text_for_log(str(exc))}"
+        )
+        record_html_rendering_failure()
+        record_html_rendering_skipped()
+    return _static_html_result(
+        content, metadata, rendered_with_js=False, render_status="unavailable"
+    )
 
 
 async def _convert_html(req: ConversionRequest, deps: ConversionDeps) -> ConversionResult:
@@ -611,7 +724,9 @@ async def _convert_html(req: ConversionRequest, deps: ConversionDeps) -> Convers
 
     if req.degraded_force_render and not req.force_ocr:
         content, metadata = await _require_http_payload(req, deps)
-        return _static_html_result(content, metadata, rendered_with_js=False)
+        return _static_html_result(
+            content, metadata, rendered_with_js=False, render_status="unavailable"
+        )
 
     if (
         req.force_render
@@ -634,46 +749,17 @@ async def _convert_html(req: ConversionRequest, deps: ConversionDeps) -> Convers
     ):
         raise UnsupportedMediaTypeError(metadata["content_type"], target_format="html")
 
-    if (
-        "html" in metadata["content_type"].lower()
-        and not req.force_render
-        and await run_in_html_executor(
-            should_use_playwright_for_html, req.url, content, metadata["content_type"]
-        )
-    ):
-        try:
-            rendered = await render_html_with_metrics(
-                deps.renderer,
-                req.url,
-                wait_for_selector=req.wait_for_selector,
-                raw_size_hint=len(content),
-                fail_fast=False,
-            )
-            if rendered is not None:
-                meta = (metadata["url"], metadata["content_type"], metadata["size"])
-                return _rendered_html_result(rendered, meta)
-        except (
-            SelectorTimeoutError,
-            URLValidationError,
-            RobotsDisallowedError,
-            CrawlDelayExceededError,
-            ContentTooLargeError,
-        ):
-            raise
-        except (
-            PDFGeneratorError,
-            BrowserCapacityError,
-            BrowserPoolError,
-            RuntimeError,
-            OSError,
-            TimeoutError,
-        ) as exc:
-            logger.warning(
-                f"Auto-detected Playwright HTML rendering failed for {req.url}, serving static HTML: {exc}"
-            )
-            record_html_rendering_failure()
-
-    return _static_html_result(content, metadata, rendered_with_js=False)
+    is_html = "html" in metadata["content_type"].lower()
+    if is_html:
+        auto_res = await _auto_render_html_if_needed(req, deps, content, metadata)
+        if auto_res is not None:
+            return auto_res
+    return _static_html_result(
+        content,
+        metadata,
+        rendered_with_js=False,
+        render_status="not_needed" if is_html else None,
+    )
 
 
 async def _convert_markdown(req: ConversionRequest, deps: ConversionDeps) -> ConversionResult:

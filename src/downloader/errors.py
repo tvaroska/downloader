@@ -27,7 +27,12 @@ from .ports import (
     UnsupportedMediaTypeError,
     WorkerTimeoutError,
 )
-from .validation import DNSResolutionError, URLValidationError, redact_url_for_log
+from .validation import (
+    DNSResolutionError,
+    URLValidationError,
+    redact_text_for_log,
+    redact_url_for_log,
+)
 
 ErrorContext = Literal["download", "render", "batch", "schedule"]
 LogLevel = Literal["info", "warning", "error", "exception"]
@@ -141,6 +146,7 @@ def _classify_special_error(
             status_code=503,
             error_type="service_unavailable",
             message="Browser rendering service temporarily unavailable. Please try again later.",
+            headers={"Retry-After": "5"},
             retryable=True,
             log_level="warning",
         )
@@ -218,7 +224,8 @@ def log_classified_error(
 ) -> None:
     """Log `exc` at the severity prescribed by `classified.log_level` with redacted target URL."""
     safe_target = redact_url_for_log(target)
-    msg = f"{classified.error_type} for {safe_target}: {exc}"
+    safe_exc = redact_text_for_log(str(exc))
+    msg = f"{classified.error_type} for {safe_target}: {safe_exc}"
     if classified.log_level == "info":
         log.info(msg)
     elif classified.log_level == "warning":

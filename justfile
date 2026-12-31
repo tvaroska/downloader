@@ -2,15 +2,15 @@
 default:
     @just --list
 
-# Install dependencies
+# Install dependencies (including optional stateful and telemetry extras for full test suite)
 install:
-    uv sync --upgrade
+    uv sync --all-extras --no-config --default-index https://pypi.org/simple
     uv run pre-commit install
 
 # Format and lint code
 fmt:
-    uv run ruff check --fix src/ tests/ examples/
-    uv run ruff format src/ tests/ examples/
+    uv run ruff check --fix src/ tests/ examples/ sdks/python/
+    uv run ruff format src/ tests/ examples/ sdks/python/
 
 # Read-only verification gate (Python + typed SDK suites)
 check:
@@ -18,13 +18,14 @@ check:
     set -euo pipefail
     uv lock --check --offline --no-config
     uv run --no-sync ast-grep scan --rule specs/ast.rules.yaml .
-    uv run --no-sync ruff check src/ tests/ examples/
-    uv run --no-sync ruff format --check src/ tests/ examples/
-    uv run --no-sync mypy src/ tests/
+    uv run --no-sync ruff check src/ tests/ examples/ sdks/python/
+    uv run --no-sync ruff format --check src/ tests/ examples/ sdks/python/
+    uv run --no-sync mypy src/ tests/ examples/
     COV_JSON="$(mktemp /tmp/downloader-cov.XXXXXX.json)"
     trap 'rm -f "${COV_JSON}"' EXIT
     uv run --no-sync pytest -p no:cacheprovider --cov=src/downloader --cov-report="json:${COV_JSON}" --cov-report=term-missing --cov-fail-under=88 -n auto -m "not (integration or e2e or network or requires_redis or requires_playwright)"
     uv run --no-sync python scripts/check_critical_coverage.py "${COV_JSON}"
+    uv run --no-sync python scripts/check_release_ready.py
     uv run --no-sync pytest -p no:cacheprovider sdks/python/tests -c sdks/python/pyproject.toml
     node --test sdks/javascript/test/client.test.mjs
     if [[ -x sdks/javascript/node_modules/.bin/tsc ]]; then
@@ -43,9 +44,9 @@ check:
 test:
     uv run pytest tests/ -v
 
-# Run development server
+# Run stateless development server (set REDIS_URI explicitly for optional batch/schedules)
 dev:
-    REDIS_URI="redis://localhost:6379" uv run python -m uvicorn downloader.main:app --host 0.0.0.0 --port 8000 --reload
+    uv run python -m uvicorn downloader.main:app --host 0.0.0.0 --port 8000 --reload
 
 # Run split worker process locally against Redis
 worker:

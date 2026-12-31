@@ -157,6 +157,12 @@ class HTTPClient:
                 "Cache-Control": "no-cache",
             },
         )
+        logger.info(
+            f"HTTP client initialized with connection pooling: "
+            f"max_connections={self._limits.max_connections}, "
+            f"max_keepalive={self._limits.max_keepalive_connections}, "
+            f"max_download_size={self.max_download_size}"
+        )
 
     @property
     def transport(self) -> httpx.AsyncBaseTransport:
@@ -172,13 +178,6 @@ class HTTPClient:
     def has_proxy_mounts(self) -> bool:
         """Return True if any per-scheme proxy mounts are registered on the client."""
         return bool(self._client._mounts)
-
-        logger.info(
-            f"HTTP client initialized with connection pooling: "
-            f"max_connections={self._limits.max_connections}, "
-            f"max_keepalive={self._limits.max_keepalive_connections}, "
-            f"max_download_size={self.max_download_size}"
-        )
 
     async def _validate_redirect(self, source_url: str, next_url: str) -> None:
         if self._egress_policy is not None:

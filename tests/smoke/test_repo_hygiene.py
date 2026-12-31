@@ -248,6 +248,10 @@ def test_dockerfile_and_cloudbuild_image_hardening() -> None:
     assert "curl" not in non_comment_lines, "Dockerfile must not install or invoke curl"
     assert "chown -R root:root /app" in dockerfile_text
     assert "chown -R appuser:appuser /app" not in dockerfile_text
+    assert "chown -R root:root /usr/local/share/playwright" in dockerfile_text
+    assert "chown -R appuser:appuser /usr/local/share/playwright" not in dockerfile_text
+    assert "uv sync --frozen --no-dev --no-editable" in dockerfile_text
+    assert "--all-extras" not in non_comment_lines
 
     cb = yaml_mod.safe_load((REPO_ROOT / "cloudbuild.yaml").read_text(encoding="utf-8"))
     for step in cb["steps"]:

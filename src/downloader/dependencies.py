@@ -13,9 +13,7 @@ from .config import Settings, get_settings
 from .crawling import DomainThrottle, RobotsChecker
 from .http_client import HTTPClient, RedirectPolicyHook
 from .ports import BrowserRenderer, JobStore, WorkQueue
-from .scheduler import ExecutionStorage, SchedulerService
 from .validation import EgressPolicy
-from .worker_queue import WorkerQueue
 
 logger = logging.getLogger(__name__)
 
@@ -84,12 +82,12 @@ def get_settings_dependency() -> Settings:
     return get_settings()
 
 
-async def get_scheduler_dependency(request: Request) -> SchedulerService | None:
+async def get_scheduler_dependency(request: Request) -> Any:
     """Return `SchedulerService` from `app.state` when Redis is configured."""
     return getattr(request.app.state, "scheduler", None)
 
 
-async def get_execution_storage_dependency(request: Request) -> ExecutionStorage | None:
+async def get_execution_storage_dependency(request: Request) -> Any:
     """Return `ExecutionStorage` from `app.state` when Redis is configured."""
     return getattr(request.app.state, "execution_storage", None)
 
@@ -144,6 +142,8 @@ async def get_worker_queue_dependency(
     redis_client = getattr(job_manager, "redis_client", None)
     if redis_client is not None and job_manager is getattr(request.app.state, "job_manager", None):
         active_settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
+        from .worker_queue import WorkerQueue
+
         queue = WorkerQueue(
             redis_client,
             max_remote_browser_calls=active_settings.worker.max_remote_browser_calls,
@@ -186,8 +186,8 @@ HTTPClientDep = Annotated[HTTPClient, Depends(get_http_client)]
 JobStoreDep = Annotated[JobStore | None, Depends(get_job_manager_dependency)]
 PDFSemaphoreDep = Annotated[asyncio.Semaphore, Depends(get_pdf_semaphore)]
 BatchSemaphoreDep = Annotated[asyncio.Semaphore, Depends(get_batch_semaphore)]
-SchedulerDep = Annotated[SchedulerService | None, Depends(get_scheduler_dependency)]
-ExecutionStorageDep = Annotated[ExecutionStorage | None, Depends(get_execution_storage_dependency)]
+SchedulerDep = Annotated[Any, Depends(get_scheduler_dependency)]
+ExecutionStorageDep = Annotated[Any, Depends(get_execution_storage_dependency)]
 RobotsCheckerDep = Annotated[RobotsChecker, Depends(get_robots_checker)]
 DomainThrottleDep = Annotated[DomainThrottle, Depends(get_domain_throttle)]
 WorkQueueDep = Annotated[WorkQueue | None, Depends(get_worker_queue_dependency)]

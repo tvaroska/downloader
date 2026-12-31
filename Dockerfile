@@ -56,7 +56,8 @@ COPY run.py ./
 RUN groupadd -r appuser && useradd -r -g appuser appuser \
     && mkdir -p /home/appuser \
     && chown -R appuser:appuser /home/appuser \
-    && chown -R appuser:appuser /usr/local/share/playwright \
+    && chown -R root:root /usr/local/share/playwright \
+    && chmod -R a+rX,go-w /usr/local/share/playwright \
     && chown -R root:root /app \
     && chmod -R a+rX,go-w /app
 

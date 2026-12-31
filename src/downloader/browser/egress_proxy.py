@@ -74,7 +74,14 @@ def _rewrite_http_request_head(
         forwarded_headers.append(hdr)
 
     if not has_host:
-        host_hdr = parsed.netloc or (parsed.hostname or "")
+        hostname = parsed.hostname or ""
+        host_hdr = f"[{hostname}]" if ":" in hostname else hostname
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None and port != 80:
+            host_hdr = f"{host_hdr}:{port}"
         forwarded_headers.append(f"Host: {host_hdr}")
     forwarded_headers.append("Connection: close")
     return ("\r\n".join(forwarded_headers) + "\r\n\r\n").encode("latin-1")
@@ -223,11 +230,18 @@ class BrowserEgressProxy:
             validated_ips = await self._egress_policy.resolve_host(host, port)
         else:
             validated_ips = await resolve_and_validate_host_async(host, port, get_settings())
-        connect_target = validated_ips[0] if validated_ips else host
-        return await asyncio.wait_for(
-            asyncio.open_connection(connect_target, port),
-            timeout=_CONNECT_TIMEOUT_SECONDS,
-        )
+        targets = validated_ips if validated_ips else [host]
+        last_exc: Exception | None = None
+        for connect_target in targets:
+            try:
+                return await asyncio.wait_for(
+                    asyncio.open_connection(connect_target, port),
+                    timeout=_CONNECT_TIMEOUT_SECONDS,
+                )
+            except (TimeoutError, OSError) as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
     async def _forward_connect(
         self,
@@ -274,7 +288,11 @@ class BrowserEgressProxy:
             )
             return
 
-        port = parsed.port or 80
+        try:
+            explicit_port = parsed.port
+        except ValueError as exc:
+            raise URLValidationError(f"Invalid port in browser proxy request: {exc}") from exc
+        port = 80 if explicit_port is None else explicit_port
         upstream_reader, upstream_writer = await self._open_pinned_upstream(parsed.hostname, port)
         genexit = False
         try:

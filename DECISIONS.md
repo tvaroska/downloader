@@ -6,6 +6,13 @@ history — supersede an old decision with a new entry that references it.
 
 ---
 
+## 2026-12-31 — M0/10a & 10b Prune Gate (Local)
+
+- **10b Prune (`VP-2`/`PM-1`):** Moved `redis`, `apscheduler`, and `opentelemetry-*` to optional extras (`stateful`, `telemetry`, `all`) excluded from the Docker image (`opentelemetry-api` stays transitive via `fastapi`), with lazy imports. Froze JS/Go SDKs, `/batch`, `/schedules`, split workers, and OTel as unsupported until `M0-11`–`M0-13` pass; kept Python SDK; dropped quotas.
+- **Approved `spec/contracts.md`:** Added `X-Rendered-With-JS` on multi-format/PDF/screenshot + `X-Render-Status` (`rendered|not_needed|unavailable`), 20 MiB UTF-8 multi-format cap (`CONTENT_MAX_MULTI_FORMAT_BYTES`, `413`), `Retry-After: 5` on browser `503`, and `%23` in `wait_for` curl examples.
+
+---
+
 ## 2026-11-27 — `v0.8.5` P0, P1, P2 & P3 Review Hardening Passes (Implemented Locally at `fc8e6c4`, `30795c8`, `269399e`, `375e8e7` & `38cea8e`, Pending Release)
 
 - **Decision (Pure-core adapter decoupling, `robots.txt` redirect/token rules, browser slot serialization, `400` body envelope, `timeout_ms` propagation, pool health/SIGKILL, pre-stop `/health`-only `503`, dedicated `WEBHOOK_SECRET_KEY`, `domcontentloaded` PDF default, unified `EgressPolicy`, fake/runtime parity & `88%`/`75%` coverage floors — `A-6`..`A-9`, `S-3`/`A-17`, `S-5`..`S-8`, `S-10`..`S-12`, `T-11`..`T-14` at `38cea8e`):**

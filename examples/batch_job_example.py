@@ -5,13 +5,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from typing import Any
 
 import httpx
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("API_URL", "http://localhost:8000")
+API_KEY = os.environ.get("DOWNLOADER_KEY")
 POLL_INTERVAL = 2
+
+
+def _auth_headers() -> dict[str, str]:
+    return {"X-API-Key": API_KEY} if API_KEY else {}
 
 
 async def submit_batch_job(urls_with_formats: list[dict[str, str]]) -> str | None:
@@ -23,7 +29,7 @@ async def submit_batch_job(urls_with_formats: list[dict[str, str]]) -> str | Non
         "timeout_per_url": 30,
     }
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(headers=_auth_headers()) as client:
         response = await client.post(f"{BASE_URL}/batch", json=request_data)
         if response.status_code != 200:
             print(f"Failed to submit job: {response.status_code}\n{response.text}")
@@ -37,22 +43,24 @@ async def submit_batch_job(urls_with_formats: list[dict[str, str]]) -> str | Non
 
 async def get_job_status(job_id: str) -> dict[str, Any] | None:
     """Get the current status of a job."""
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(headers=_auth_headers()) as client:
         response = await client.get(f"{BASE_URL}/jobs/{job_id}/status")
         if response.status_code != 200:
             print(f"Failed to get job status: {response.status_code}")
             return None
-        return response.json()
+        data: dict[str, Any] = response.json()
+        return data
 
 
 async def download_job_results(job_id: str) -> dict[str, Any] | None:
     """Download the results of a completed job."""
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(headers=_auth_headers()) as client:
         response = await client.get(f"{BASE_URL}/jobs/{job_id}/results")
         if response.status_code != 200:
             print(f"Failed to download results: {response.status_code}\n{response.text}")
             return None
-        return response.json()
+        data: dict[str, Any] = response.json()
+        return data
 
 
 async def wait_for_completion(job_id: str) -> dict[str, Any] | None:

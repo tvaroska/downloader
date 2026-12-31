@@ -174,6 +174,16 @@ class ContentConfig(BaseSettings):
         le=500 * 1024 * 1024,
         description="Maximum download and rendered output size in bytes (default: 50MB)",
     )
+    max_multi_format_response_bytes: int = Field(
+        default=20 * 1024 * 1024,
+        ge=1024,
+        le=500 * 1024 * 1024,
+        validation_alias=AliasChoices(
+            "CONTENT_MAX_MULTI_FORMAT_BYTES",
+            "CONTENT_MAX_MULTI_FORMAT_RESPONSE_BYTES",
+        ),
+        description="Maximum serialized UTF-8 JSON size for multi-format responses (default: 20 MiB)",
+    )
     cache_max_size: int = Field(
         default=1000,
         ge=0,
@@ -207,7 +217,7 @@ class ContentConfig(BaseSettings):
         description="Minimum body text chars for JS framework detection (default: 200)",
     )
 
-    model_config = SettingsConfigDict(env_prefix="CONTENT_", extra="ignore")
+    model_config = SettingsConfigDict(env_prefix="CONTENT_", populate_by_name=True, extra="ignore")
 
     @field_validator("html_js_heavy_domains", mode="before")
     @classmethod

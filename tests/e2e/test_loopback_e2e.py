@@ -554,6 +554,8 @@ async def test_loopback_size_cap_413_robots_403_and_multi_browser_pdf_capture(
             )
             assert pdf_single.status_code == 200
             assert pdf_single.content.startswith(b"%PDF-")
+            assert pdf_single.headers.get("x-rendered-with-js") == "true"
+            assert pdf_single.headers.get("x-render-status") == "rendered"
             assert 'filename="download.pdf"' in pdf_single.headers.get("content-disposition", "")
 
             multi_browser = await client.get(
@@ -561,7 +563,20 @@ async def test_loopback_size_cap_413_robots_403_and_multi_browser_pdf_capture(
                 headers={**auth, "Accept": "application/pdf, image/png"},
             )
             assert multi_browser.status_code == 200
+            assert multi_browser.headers.get("x-rendered-with-js") == "true"
             multi_body = multi_browser.json()
             assert "errors" not in multi_body
             assert multi_body["application/pdf"]
             assert multi_body["image/png"]
+
+            html_plus_pdf = await client.get(
+                f"{app_base}/{fixture_base}/spa-page",
+                headers={**auth, "Accept": "text/html, application/pdf"},
+            )
+            assert html_plus_pdf.status_code == 200
+            assert html_plus_pdf.headers.get("x-rendered-with-js") == "true"
+            assert html_plus_pdf.headers.get("x-render-status") == "rendered"
+            hp_body = html_plus_pdf.json()
+            assert "errors" not in hp_body
+            assert "Hydrated loopback content" in hp_body["text/html"]
+            assert hp_body["application/pdf"]

@@ -51,7 +51,7 @@ from .ports import (
     enforce_rendered_output_size,
 )
 from .telemetry import get_tracer
-from .validation import EgressPolicy, URLValidationError
+from .validation import EgressPolicy, URLValidationError, redact_text_for_log, redact_url_for_log
 
 __all__ = [
     "BrowserSession",
@@ -245,14 +245,16 @@ class PlaywrightPDFGenerator:
         resolved_max_bytes = (
             max_output_bytes if max_output_bytes is not None else cfg.content.max_download_size
         )
+        has_explicit_timeout = bool(options and "timeout" in options)
         session_budget = (
             max(15.0, (float(timeout_ms) / 1000.0) * 2.0 + 10.0)
-            if timeout_ms > self.page_load_timeout
-            else None
+            if has_explicit_timeout and timeout_ms >= self.page_load_timeout
+            else (max(2.0, (float(timeout_ms) / 1000.0) + 5.0) if has_explicit_timeout else None)
         )
+        safe_url = redact_url_for_log(url)
         tracer = get_tracer(__name__)
         with tracer.start_as_current_span("playwright.generate_pdf") as span:
-            span.set_attribute("http.url", url)
+            span.set_attribute("http.url", safe_url)
             try:
                 session = BrowserSession(
                     self,
@@ -261,7 +263,7 @@ class PlaywrightPDFGenerator:
                     timeout_seconds=session_budget,
                 )
                 async with session as (_context, page):
-                    logger.info(f"Loading page: {url}")
+                    logger.info(f"Loading page: {safe_url}")
                     await navigate_and_validate(
                         session,
                         url,
@@ -306,10 +308,12 @@ class PlaywrightPDFGenerator:
             ):
                 raise
             except (PlaywrightTimeoutError, TimeoutError) as exc:
-                logger.error(f"PDF generation timed out for {url}: {exc}")
+                logger.error(
+                    f"PDF generation timed out for {safe_url}: {redact_text_for_log(str(exc))}"
+                )
                 raise RenderTimeoutError(f"PDF generation timed out: {exc}") from exc
             except (PlaywrightError, BrowserPoolError, RuntimeError, OSError, ValueError) as exc:
-                logger.error(f"Unexpected error generating PDF: {exc}")
+                logger.error(f"Unexpected error generating PDF: {redact_text_for_log(str(exc))}")
                 raise PDFGeneratorError(f"PDF generation failed: {exc}") from exc
 
     async def generate_screenshot(  # noqa: PLR0913
@@ -343,14 +347,16 @@ class PlaywrightPDFGenerator:
         resolved_max_bytes = (
             max_output_bytes if max_output_bytes is not None else cfg.content.max_download_size
         )
+        has_explicit_timeout = bool(options and "timeout" in options)
         session_budget = (
             max(15.0, (float(timeout_ms) / 1000.0) * 2.0 + 10.0)
-            if timeout_ms > self.page_load_timeout
-            else None
+            if has_explicit_timeout and timeout_ms >= self.page_load_timeout
+            else (max(2.0, (float(timeout_ms) / 1000.0) + 5.0) if has_explicit_timeout else None)
         )
+        safe_url = redact_url_for_log(url)
         tracer = get_tracer(__name__)
         with tracer.start_as_current_span("playwright.screenshot") as span:
-            span.set_attribute("http.url", url)
+            span.set_attribute("http.url", safe_url)
             span.set_attribute("screenshot.type", image_type)
             span.set_attribute("screenshot.full_page", bool(shot_options.get("full_page", False)))
             try:
@@ -381,6 +387,7 @@ class PlaywrightPDFGenerator:
                     screenshot_kwargs: dict[str, Any] = {
                         "type": image_type,
                         "full_page": bool(shot_options.get("full_page", False)),
+                        "timeout": timeout_ms,
                     }
                     if image_type == "jpeg" and "quality" in shot_options:
                         screenshot_kwargs["quality"] = int(shot_options["quality"])
@@ -408,10 +415,14 @@ class PlaywrightPDFGenerator:
             ):
                 raise
             except (PlaywrightTimeoutError, TimeoutError) as exc:
-                logger.error(f"Screenshot capture timed out for {url}: {exc}")
+                logger.error(
+                    f"Screenshot capture timed out for {safe_url}: {redact_text_for_log(str(exc))}"
+                )
                 raise RenderTimeoutError(f"Screenshot capture timed out: {exc}") from exc
             except (PlaywrightError, BrowserPoolError, RuntimeError, OSError, ValueError) as exc:
-                logger.error(f"Unexpected error capturing screenshot: {exc}")
+                logger.error(
+                    f"Unexpected error capturing screenshot: {redact_text_for_log(str(exc))}"
+                )
                 raise ScreenshotGeneratorError(f"Screenshot generation failed: {exc}") from exc
 
 

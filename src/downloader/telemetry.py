@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
-
-from opentelemetry import propagate, trace
-from opentelemetry.context import Context
 
 from . import __version__
 from .config import TelemetryConfig
@@ -16,6 +14,23 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SpanExporter
 
+_otel_propagate: Any = None
+_otel_trace: Any = None
+_OtelContext: Any = None
+_OTEL_AVAILABLE = False
+
+try:
+    from opentelemetry import propagate as _imported_propagate
+    from opentelemetry import trace as _imported_trace
+    from opentelemetry.context import Context as _imported_context
+
+    _otel_propagate = _imported_propagate
+    _otel_trace = _imported_trace
+    _OtelContext = _imported_context
+    _OTEL_AVAILABLE = True
+except ImportError:
+    pass
+
 logger = logging.getLogger(__name__)
 
 _provider: TracerProvider | None = None
@@ -23,14 +38,38 @@ _instrumented_app: Any = None
 _global_instrumented = False
 
 
-def get_tracer(name: str = "downloader") -> trace.Tracer:
-    """Return a tracer backed by the active TracerProvider (or no-op when disabled)."""
-    return trace.get_tracer(name, __version__)
+class _NoopSpan:
+    def set_attribute(self, _key: str, _value: Any) -> None:
+        return None
+
+    def record_exception(self, _exc: BaseException) -> None:
+        return None
+
+    def set_status(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+class _NoopTracer:
+    @contextmanager
+    def start_as_current_span(self, _name: str, **_kwargs: Any) -> Iterator[_NoopSpan]:
+        yield _NoopSpan()
+
+
+_NOOP_TRACER = _NoopTracer()
+
+
+def get_tracer(name: str = "downloader") -> Any:
+    """Return a tracer backed by the active TracerProvider (or no-op when disabled/uninstalled)."""
+    if not _OTEL_AVAILABLE or _otel_trace is None:
+        return _NOOP_TRACER
+    return _otel_trace.get_tracer(name, __version__)
 
 
 def get_current_trace_context() -> tuple[str | None, str | None]:
     """Return `(trace_id_hex, span_id_hex)` for the active valid span, or `(None, None)`."""
-    span = trace.get_current_span()
+    if not _OTEL_AVAILABLE or _otel_trace is None:
+        return None, None
+    span = _otel_trace.get_current_span()
     if span is None:
         return None, None
     ctx = span.get_span_context()
@@ -42,15 +81,18 @@ def get_current_trace_context() -> tuple[str | None, str | None]:
 def inject_trace_headers(headers: dict[str, str] | None = None) -> dict[str, str]:
     """Inject W3C traceparent/tracestate headers from the active context into a dict."""
     carrier: dict[str, str] = dict(headers) if headers else {}
-    propagate.inject(carrier)
+    if _OTEL_AVAILABLE and _otel_propagate is not None:
+        _otel_propagate.inject(carrier)
     return carrier
 
 
-def extract_trace_context(headers: Mapping[str, str] | None) -> Context:
-    """Extract an OpenTelemetry Context from W3C carrier headers."""
+def extract_trace_context(headers: Mapping[str, str] | None) -> Any:
+    """Extract an OpenTelemetry Context from W3C carrier headers (or `None` when unavailable)."""
+    if not _OTEL_AVAILABLE or _otel_propagate is None or _OtelContext is None:
+        return None
     if not headers:
-        return Context()
-    return propagate.extract(dict(headers))
+        return _OtelContext()
+    return _otel_propagate.extract(dict(headers))
 
 
 def _resolve_otlp_traces_endpoint(endpoint: str) -> str:
@@ -106,15 +148,20 @@ def configure_telemetry(
         logger.debug("OpenTelemetry disabled (OTEL_ENABLED=false)")
         return None
 
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from opentelemetry.sdk.resources import Resource
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import (
-        BatchSpanProcessor,
-        ConsoleSpanExporter,
-        SimpleSpanProcessor,
-    )
-    from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
+    try:
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import (
+            BatchSpanProcessor,
+            ConsoleSpanExporter,
+            SimpleSpanProcessor,
+        )
+        from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
+    except ImportError as exc:
+        raise RuntimeError(
+            "OpenTelemetry requires optional dependencies: install downloader[telemetry]"
+        ) from exc
 
     resource = Resource.create(
         {
@@ -139,7 +186,8 @@ def configure_telemetry(
     if extra_exporter is not None:
         provider.add_span_processor(SimpleSpanProcessor(extra_exporter))
 
-    trace.set_tracer_provider(provider)
+    assert _otel_trace is not None
+    _otel_trace.set_tracer_provider(provider)
     _provider = provider
     _instrument_app_and_clients(app, provider)
 

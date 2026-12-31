@@ -151,6 +151,28 @@ def _drain_zlib_tail(
     return False
 
 
+def _consume_gzip_chunk(
+    zlib_dec: zlib._Decompress,
+    chunk: bytes,
+    buf: _BoundedDecodeBuffer,
+) -> tuple[zlib._Decompress, bool]:
+    """Decode one or more concatenated RFC 1952 gzip members within `buf`'s limits."""
+    remaining = chunk
+    while remaining:
+        if zlib_dec.eof:
+            zlib_dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        piece = zlib_dec.decompress(remaining, buf.step_limit())
+        if buf.append_decoded(piece):
+            return zlib_dec, True
+        if zlib_dec.unconsumed_tail:
+            remaining = zlib_dec.unconsumed_tail
+        elif zlib_dec.eof:
+            remaining = zlib_dec.unused_data
+        else:
+            break
+    return zlib_dec, False
+
+
 def _finalize_zlib_stream(
     zlib_dec: zlib._Decompress | None,
     codec: str,
@@ -165,6 +187,10 @@ def _finalize_zlib_stream(
             break
         if buf.append_decoded(piece):
             return buf.build_bytes()
+    if codec in {"gzip", "x-gzip"} and zlib_dec.eof and zlib_dec.unused_data:
+        zlib_dec, stopped = _consume_gzip_chunk(zlib_dec, zlib_dec.unused_data, buf)
+        if stopped:
+            return buf.build_bytes()
     if not zlib_dec.eof:
         raise on_decode_error(f"Invalid {codec} stream: truncated or incomplete input")
     return buf.build_bytes()
@@ -176,12 +202,17 @@ async def _decode_zlib_stream(
     buf: _BoundedDecodeBuffer,
     on_decode_error: Callable[[str], Exception],
 ) -> bytes:
-    zlib_dec: zlib._Decompress | None = (
-        zlib.decompressobj(16 + zlib.MAX_WBITS) if codec in {"gzip", "x-gzip"} else None
-    )
+    is_gzip = codec in {"gzip", "x-gzip"}
+    zlib_dec: zlib._Decompress | None = zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
     try:
         async for raw_chunk in _iter_wire_chunks(response):
             buf.record_raw(raw_chunk)
+            if is_gzip:
+                assert zlib_dec is not None
+                zlib_dec, stopped = _consume_gzip_chunk(zlib_dec, raw_chunk, buf)
+                if stopped:
+                    return buf.build_bytes()
+                continue
             if zlib_dec is None:
                 zlib_dec, first_piece = _init_deflate_decompressor(raw_chunk, buf.step_limit())
                 if buf.append_decoded(first_piece):

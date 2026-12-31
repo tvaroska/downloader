@@ -79,9 +79,14 @@ class TestPlaywrightIdleScaleToZero:
     async def test_scales_pool_to_none_after_idle_timeout_and_restarts_lazily(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import types
+
         created_pools: list[AsyncMock] = []
         now = [1000.0]
-        monkeypatch.setattr("downloader.pdf_generator.time.monotonic", lambda: now[0])
+        # Replace module-level `time` binding so asyncio's own monotonic clock stays live.
+        monkeypatch.setattr(
+            "downloader.pdf_generator.time", types.SimpleNamespace(monotonic=lambda: now[0])
+        )
 
         def _make_pool(*_args, **_kwargs) -> AsyncMock:
             p = AsyncMock()
@@ -100,6 +105,18 @@ class TestPlaywrightIdleScaleToZero:
             created_pools.append(p)
             return p
 
+        real_sleep = asyncio.sleep
+        ticks: asyncio.Queue[None] = asyncio.Queue()
+
+        async def _fast_sleep(seconds: float) -> None:
+            if seconds == 5.0:
+                await ticks.get()
+                await real_sleep(0)
+                return
+            await real_sleep(seconds)
+
+        monkeypatch.setattr("downloader.pdf_generator.asyncio.sleep", _fast_sleep)
+
         with patch("downloader.pdf_generator.BrowserPool", side_effect=_make_pool):
             gen = PlaywrightPDFGenerator(pool_size=2, max_uses_per_browser=25, idle_timeout=10.0)
             try:
@@ -109,24 +126,19 @@ class TestPlaywrightIdleScaleToZero:
                 assert gen.pool is pool_1
                 assert len(created_pools) == 1
                 pool_1.start.assert_awaited_once()
+                assert gen._idle_task is not None
 
-                # Advance virtual clock past idle_timeout and invoke one reaper tick deterministically.
-                now[0] += 15.0
-                if gen._idle_task is not None:
-                    gen._idle_task.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await gen._idle_task
-                    gen._idle_task = None
-                async with gen._start_lock:
-                    idle_for = now[0] - gen._last_used_at
-                    if (
-                        gen.pool is not None
-                        and gen._active_contexts == 0
-                        and idle_for >= gen.idle_timeout
-                    ):
-                        stale_pool = gen.pool
-                        gen.pool = None
-                        await stale_pool.close()
+                # Tick before idle_timeout expires keeps the pool open.
+                now[0] += 5.0
+                ticks.put_nowait(None)
+                await real_sleep(0.01)
+                assert gen.pool is pool_1
+                pool_1.close.assert_not_awaited()
+
+                # Advance past idle_timeout and let the real `_idle_reaper_loop` close the pool.
+                now[0] += 10.0
+                ticks.put_nowait(None)
+                await asyncio.wait_for(gen._idle_task, timeout=1.0)
 
                 assert gen.pool is None
                 pool_1.close.assert_awaited_once()
@@ -136,6 +148,8 @@ class TestPlaywrightIdleScaleToZero:
                     assert gen.pool is created_pools[1]
                     assert len(created_pools) == 2
                     now[0] += 25.0
+                    ticks.put_nowait(None)
+                    await real_sleep(0.01)
                     assert gen._active_contexts == 1
                     assert gen.pool is created_pools[1]
             finally:
@@ -265,3 +279,63 @@ async def test_cancel_during_context_close_still_releases_browser(
 
     mock_pool.release_browser.assert_awaited_once_with(mock_browser)
     assert gen._active_contexts == 0
+
+
+@pytest.mark.unit
+async def test_teardown_drains_and_cancels_pending_ssrf_guard_tasks_before_close() -> None:
+    """`R119`/`DLC-8`: Active `_guard` tasks are tracked and drained/cancelled before `ctx.close()`."""
+    events: list[str] = []
+    guard_started = asyncio.Event()
+    guard_release = asyncio.Event()
+
+    async def _slow_validate(_url: str) -> str:
+        guard_started.set()
+        await guard_release.wait()
+        return "https://example.com"
+
+    egress = MagicMock()
+    egress.validate_url = AsyncMock(side_effect=_slow_validate)
+
+    mock_context = AsyncMock()
+    mock_context.new_page = AsyncMock(return_value=AsyncMock())
+    mock_context.on = MagicMock()
+    mock_context.remove_listener = MagicMock(
+        side_effect=lambda *_: events.append("remove_listener")
+    )
+    captured_guard: list[object] = []
+
+    async def _register_route(_pattern: str, handler: object) -> None:
+        captured_guard.append(handler)
+
+    async def _unroute_all(*, behavior: str = "default") -> None:
+        assert behavior == "wait"
+        events.append("unroute_wait")
+
+    async def _close_ctx() -> None:
+        events.append("close")
+
+    mock_context.route = AsyncMock(side_effect=_register_route)
+    mock_context.unroute_all = AsyncMock(side_effect=_unroute_all)
+    mock_context.close = AsyncMock(side_effect=_close_ctx)
+
+    mock_pool = MagicMock()
+    mock_pool.get_browser = AsyncMock(return_value=MagicMock())
+    mock_pool.create_context = AsyncMock(return_value=mock_context)
+    mock_pool.release_browser = AsyncMock()
+    gen = PlaywrightPDFGenerator(pool_size=1, idle_timeout=0.0)
+    gen.pool = mock_pool
+
+    route = AsyncMock()
+    route.request = MagicMock(url="https://example.com/slow")
+    guard_task: asyncio.Task[None] | None = None
+    async with BrowserSession(gen, egress_policy=egress):
+        handler = captured_guard[0]
+        assert callable(handler)
+        guard_task = asyncio.create_task(handler(route))
+        await asyncio.wait_for(guard_started.wait(), timeout=1.0)
+
+    assert guard_task is not None
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(guard_task, timeout=1.0)
+    assert events == ["remove_listener", "unroute_wait", "close"]
+    assert not mock_context._ssrf_guard_tasks

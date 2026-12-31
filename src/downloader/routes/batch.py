@@ -6,7 +6,6 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 
-import redis.exceptions as redis_exc
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 
 from ..auth import get_api_key
@@ -32,6 +31,19 @@ from ..ports import JobInfo, JobStatus, JobStore
 from ..services.batch_processor import process_background_batch_job
 from ..services.webhooks import seal_webhook_secret
 from ..validation import URLValidationError, sanitize_custom_headers, validate_url_async
+
+
+class _NoRedisError(Exception):
+    """Sentinel exception when optional `redis` extra is not installed."""
+
+
+_REDIS_ERROR: type[Exception] = _NoRedisError
+try:
+    from redis.exceptions import RedisError as _RedisError
+
+    _REDIS_ERROR = _RedisError
+except ImportError:
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +77,7 @@ def _unavailable_results_message(job_id: str, job_info: JobInfo) -> str:
 
 
 def _raise_batch_store_error(exc: Exception, message: str, error_type: str) -> NoReturn:
-    if isinstance(exc, (redis_exc.RedisError, OSError, TimeoutError)):
+    if isinstance(exc, (_REDIS_ERROR, OSError, TimeoutError)):
         logger.warning(f"{message} (storage unavailable): {exc}")
         raise HTTPException(
             status_code=503,
@@ -192,7 +204,7 @@ async def submit_batch_job(  # noqa: PLR0913
     except HTTPException:
         raise
     except (
-        redis_exc.RedisError,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,
@@ -245,7 +257,7 @@ async def get_job_status(
     except HTTPException:
         raise
     except (
-        redis_exc.RedisError,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,
@@ -314,7 +326,7 @@ async def get_job_results(
     except HTTPException:
         raise
     except (
-        redis_exc.RedisError,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,
@@ -360,7 +372,7 @@ async def cancel_job(
     except HTTPException:
         raise
     except (
-        redis_exc.RedisError,
+        _REDIS_ERROR,
         OSError,
         TimeoutError,
         RuntimeError,

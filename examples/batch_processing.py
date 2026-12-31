@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +14,8 @@ from typing import Any
 
 import httpx
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("API_URL", "http://localhost:8000")
+API_KEY = os.environ.get("DOWNLOADER_KEY")
 OUTPUT_DIR = Path("batch_outputs")
 
 EXAMPLE_URLS = [
@@ -56,7 +58,8 @@ async def process_batch_request(
     }
     start_time = time.time()
     try:
-        async with httpx.AsyncClient(timeout=300) as client:
+        headers = {"X-API-Key": API_KEY} if API_KEY else {}
+        async with httpx.AsyncClient(timeout=300, headers=headers) as client:
             submit_resp = await client.post(f"{BASE_URL}/batch", json=batch_request)
             if submit_resp.status_code != 200:
                 return {"error": submit_resp.text, "status_code": submit_resp.status_code}

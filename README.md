@@ -1,8 +1,39 @@
 # REST API Downloader
 
-FastAPI web service for programmatic URL content downloading, DOM article extraction (`BeautifulSoup` + `markdownify`), image OCR (`pytesseract` + `Pillow`), headless Chromium PDF/screenshot/SPA rendering with declarative actions (`Playwright`), SSRF-safe webhooks, and stateless-first ethical crawling (`robots.txt` + `Crawl-delay`).
+Stateless-first FastAPI service for programmatic URL downloading, article extraction (`text/plain`, `text/markdown`, `text/html`), image OCR, and headless Chromium PDF/screenshot/SPA rendering.
 
-## Security & Resource Isolation (`v0.8.3`)
+## Quick Start (Stateless: No Redis, No Playwright Required)
+
+```bash
+uv sync
+just dev # or: uv run python run.py (listens on :8000)
+
+# Extract plain text or Markdown (explicit Accept; bare curl sends Accept: */* for raw passthrough)
+curl -H "Accept: text/plain" http://localhost:8000/https://example.com
+curl -H "Accept: text/markdown" http://localhost:8000/https://example.com
+
+# Multi-format UTF-8 JSON map (single fetch, 20 MiB default cap -> HTTP 413 on overflow)
+curl -H "Accept: text/html, text/markdown" http://localhost:8000/https://example.com
+
+# Percent-encode '%', '?', and '#' in the target URL (%25, %3F, %23)
+curl -H "Accept: text/plain" \
+  "http://localhost:8000/https://example.com/search%3Fq=hello%2520world%23top?render=true"
+
+# Docker (stateless image excludes optional Redis/APScheduler/OpenTelemetry extras)
+docker run -p 8000:8000 -e DOWNLOADER_KEY=your-secret-key -e ENVIRONMENT=production \
+  us-central1-docker.pkg.dev/sites-470716/containers/downloader:latest
+```
+
+> **Note on `Accept` and URL encoding:** Omitting `Accept` returns plain text; sending `Accept: */*` (bare `curl`) returns raw upstream bytes. Outer query parameters are reserved for downloader controls (`render`, `wait_for`, `output`, `full_page`, `screenshot_format`, `actions`, `ocr`, `ocr_lang`); encode `?`, `#`, and `%` in the target URL.
+
+## Target Consumers & Non-Goals
+
+- **Primary consumer:** Content Garden (article ingestion requesting `text/html, text/markdown` and feed discovery requesting `text/html` over direct HTTP under a 20 MiB response reader limit).
+- **Supported surface:** Stateless single-URL download (`GET /{url}`), scripted browser render (`POST /render`), health/metrics endpoints, and the Python SDK (`sdks/python`).
+- **Unsupported / frozen surfaces:** `/batch`, `/schedules`, split API/worker mode, and OpenTelemetry SDK/exporters/instrumentation live behind optional extras (`downloader[stateful]`, `downloader[telemetry]`, excluded from the default Docker image; `opentelemetry-api` remains pulled transitively by FastAPI) and are unsupported until a named caller adopts them and clears `M0-11`–`M0-13` in [`docs/roadmap.md`](docs/roadmap.md). JavaScript and Go SDKs under `sdks/` are frozen.
+- **Explicit non-goals:** Multi-tenant per-key quotas (permanently dropped), general-purpose distributed crawling, and arbitrary JavaScript evaluation.
+
+## Security & Resource Isolation (`v0.8.8`)
 
 - **4-Stage SSRF Defense-in-Depth (`SSRFSafeHTTPTransport`)**:
   - Resolves hostnames via non-blocking `asyncio.to_thread` and pins the verified IP address directly at socket connect time (`connect_tcp` in `SSRFSafeNetworkBackend` with `trust_env=False`), closing DNS-rebinding TOCTOU windows.
@@ -16,7 +47,7 @@ FastAPI web service for programmatic URL content downloading, DOM article extrac
   - Automatically recycles Chromium instances after `PDF_MAX_USES_PER_BROWSER=50` renders and scales the pool to zero after `PDF_IDLE_TIMEOUT=600s` idle.
 - **Stateless-First Ethical Crawling (`robots.txt` & `Crawl-delay`)**:
   - Evaluates origin `/robots.txt` (`robots:v2:{scheme}:{netloc}`) before `GET /{url}`, `POST /render`, `POST /batch`, and scheduled executions using configurable `USER_AGENT` (`REST-API-Downloader/1.0` default) when `RESPECT_ROBOTS_TXT=true`.
-  - Uses a bounded in-memory TTL/LRU cache (`ROBOTS_CACHE_TTL=3600`, `ROBOTS_CACHE_MAX_SIZE=1000`) and monotonic per-domain delay slots out of the box without Redis, upgrading automatically to shared Redis cache keys and atomic Lua `DomainThrottle` reservations when `REDIS_URI` is configured.
+  - Uses a bounded in-memory TTL/LRU cache (`ROBOTS_CACHE_TTL=3600`, `ROBOTS_CACHE_MAX_SIZE=1000`) and **per-process** monotonic `Crawl-delay` slots without Redis: two independent replicas can each admit the first request for the same domain immediately. Service-wide pacing requires coordinated storage (without needing batch jobs).
   - Honors origin `Crawl-delay` directives capped at `MAX_CRAWL_DELAY` (`30.0s` default).
   - Returns `HTTP 403` (`error_type: "robots_disallowed"`) when disallowed by policy, and intentionally **fails open** with a structured warning log and cached sentinel when `/robots.txt` is unreachable, times out (`ROBOTS_FETCH_TIMEOUT=5.0s`), or is malformed so origin `robots.txt` outages do not block legitimate fetches.
 - **Streaming Download Size Guard & OCR Pixel Cap**:
@@ -38,53 +69,16 @@ FastAPI web service for programmatic URL content downloading, DOM article extrac
   - Leaving `DOWNLOADER_KEY` unset is intended for local development only; in production (`ENVIRONMENT=production`), always set `DOWNLOADER_KEY` (interactive `/docs`, `/redoc`, and `/openapi.json` schemas are automatically disabled with `HTTP 404` when `ENVIRONMENT=production`).
 - **Non-Root Container Runtime**: Listens on unprivileged TCP port `:8000` with isolated Playwright browser contexts, `tesseract-ocr`, graceful drain (`--timeout-graceful-shutdown 35`), and structured JSON access logging (`method`, `path`, `status_code`, optional `trace_id`/`span_id`).
 
-## Getting Started
+## Optional Full Setup (Unsupported: Redis + Playwright)
 
-### Minimal Setup (Stateless: No Redis, No Playwright)
-
-Runs out of the box without external dependencies for single-URL downloading, DOM extraction (`text/plain`, `text/markdown`, `text/html`, `application/json`), in-memory rate limiting, and `robots.txt` caching:
+Installs optional stateful extras (`downloader[stateful]`, excluded from the production image) alongside Chromium. Do not enable `/batch` or `/schedules` in production without clearing `M0-11`–`M0-13`:
 
 ```bash
-uv sync
-uv run python run.py
-
-# Plain text article extraction (explicit Accept; bare curl sends Accept: */* for raw passthrough)
-curl -H "Accept: text/plain" http://localhost:8000/https://example.com
-
-# Markdown extraction
-curl -H "Accept: text/markdown" http://localhost:8000/https://example.com
-
-# Multi-format JSON map in a single fetch
-curl -H "Accept: text/html, text/markdown" http://localhost:8000/https://example.com
-
-# Production mode with API key protection
-DOWNLOADER_KEY=your-secret-key ENVIRONMENT=production uv run python run.py
-curl -H "Authorization: Bearer your-secret-key" -H "Accept: text/plain" \
-  http://localhost:8000/https://example.com
-```
-
-### Full Setup (Redis + Playwright)
-
-Adds headless Chromium PDF/SPA rendering (`Accept: application/pdf`, `?render=true`), background `/batch` jobs, and cron `/schedules`:
-
-```bash
-uv sync
+uv sync --all-extras
 uv run playwright install chromium
 docker run -d -p 6379:6379 redis:alpine
 
 REDIS_URI=redis://localhost:6379 DOWNLOADER_KEY=your-secret-key uv run python run.py
-
-# Render PDF via Playwright
-curl -H "Authorization: Bearer your-secret-key" -H "Accept: application/pdf" \
-  -o page.pdf http://localhost:8000/https://example.com
-```
-
-### Docker
-
-```bash
-docker run -e DOWNLOADER_KEY=your-secret-key \
-  -e REDIS_URI=redis://host.docker.internal:6379 \
-  -p 8000:8000 us-central1-docker.pkg.dev/sites-470716/containers/downloader:latest
 ```
 
 ## API Endpoints
@@ -132,10 +126,9 @@ Query parameters on `GET /{url}`:
 
 ## Client SDKs
 
-First-party typed SDKs with offline unit tests live in [`sdks/`](sdks):
-- Python (`httpx` + Pydantic v2, sync & async): [`sdks/python/README.md`](sdks/python/README.md)
-- JavaScript / TypeScript (built-in `fetch`, zero runtime deps): [`sdks/javascript/README.md`](sdks/javascript/README.md)
-- Go (`net/http` stdlib, zero external deps): [`sdks/go`](sdks/go)
+- Python (`httpx` + Pydantic v2, sync & async, retained): [`sdks/python/README.md`](sdks/python/README.md)
+- JavaScript / TypeScript (**frozen / unsupported**): [`sdks/javascript/README.md`](sdks/javascript/README.md)
+- Go (**frozen / unsupported**): [`sdks/go`](sdks/go)
 
 ## Configuration
 
@@ -152,6 +145,7 @@ Configured via environment variables (see `.env.example` and [`docs/guides/confi
 - `HTTP_MAX_CONNECTIONS`: Max total HTTP connections (default: `200`)
 - `HTTP_REQUEST_TIMEOUT`: Outbound request timeout in seconds (default: `30`)
 - `CONTENT_MAX_DOWNLOAD_SIZE`: Streaming byte cap in bytes (default: `52428800` / `50MB`; returns `HTTP 413` `content_too_large`)
+- `CONTENT_MAX_MULTI_FORMAT_BYTES`: Serialized UTF-8 JSON cap for multi-format responses (default: `20971520` / `20 MiB`; returns `HTTP 413` `content_too_large`)
 - `OCR_ENABLED` / `OCR_DEFAULT_LANGUAGE` / `OCR_MAX_PIXELS`: Tesseract OCR extraction (`true`, `eng`, `25_000_000` pixel cap)
 
 ### Webhooks, Shutdown Drain, Workers & OpenTelemetry
@@ -213,9 +207,9 @@ uv run --no-sync pytest -m integration -v
 uv run --no-sync pytest -m e2e -v
 ```
 
-## Implementation Status (`v0.8.3`)
+## Implementation Status (`v0.8.8`)
 
-**Delivered through `v0.8.3`:**
+**Delivered through `v0.8.8`:**
 - Single-pass `domcontentloaded` + bounded `networkidle` settle (`v0.6.2`) eliminating navigation hangs on tracker-heavy origins
 - Direct URL endpoint (`GET /{url}`) with single- and multi-format `Accept` content negotiation (`text/plain`, `text/markdown`, `text/html`, `application/json`, `application/pdf`, `image/png`, `image/jpeg`) plus `?output=screenshot|pdf`, `?actions=`, and `?ocr=true`
 - Scripted rendering endpoint (`POST /render`) executing strictly allowlisted declarative Playwright actions (`src/downloader/browser/actions.py`, zero raw JS eval)
@@ -227,5 +221,5 @@ uv run --no-sync pytest -m e2e -v
 - Opt-in OpenTelemetry distributed tracing (`src/downloader/telemetry.py`, `OTEL_ENABLED=false` default, W3C `traceparent` across Redis, `X-Trace-ID`, and JSON log correlation)
 - DNS-pinned `SSRFSafeHTTPTransport` (`trust_env=False`, `connect_tcp` IP pinning), `3xx` redirect re-validation, Playwright `context.route("**/*", ...)` SSRF guards, stateless-first `robots.txt` + `Crawl-delay`, moving-window rate limiting, and production `/metrics*` auth + OpenAPI disablement
 
-**Deferred Backlog (See [`docs/roadmap.md`](docs/roadmap.md) and [`DECISIONS.md`](DECISIONS.md)):**
-- **Post-`v0.7.0` (`v0.8.0+`, Deferred until multi-tenant deployment):** Per-API-key `QuotaConfig`, `GET /usage`, tenant bandwidth accounting, and tier-based plans
+**Dropped / Deferred (See [`docs/roadmap.md`](docs/roadmap.md) and [`DECISIONS.md`](DECISIONS.md)):**
+- **Multi-tenant per-key quotas:** Permanently dropped (no multi-tenant caller).

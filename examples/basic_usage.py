@@ -6,13 +6,23 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from pathlib import Path
 
 import httpx
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("API_URL", "http://localhost:8000")
+API_KEY = os.environ.get("DOWNLOADER_KEY")
 OUTPUT_DIR = Path("basic_outputs")
 TIMEOUT = 30
+
+
+def _auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = {"X-API-Key": API_KEY} if API_KEY else {}
+    if extra:
+        headers.update(extra)
+    return headers
+
 
 TEST_URLS = {
     "simple": "https://example.com",
@@ -45,7 +55,7 @@ async def demo_text_format() -> None:
         try:
             response = await client.get(
                 f"{BASE_URL}/{url}",
-                headers={"Accept": "text/plain"},
+                headers=_auth_headers({"Accept": "text/plain"}),
                 timeout=TIMEOUT,
             )
             if response.status_code == 200:
@@ -66,7 +76,7 @@ async def demo_markdown_format() -> None:
         try:
             response = await client.get(
                 f"{BASE_URL}/{url}",
-                headers={"Accept": "text/markdown"},
+                headers=_auth_headers({"Accept": "text/markdown"}),
                 timeout=TIMEOUT,
             )
             if response.status_code == 200:
@@ -87,7 +97,7 @@ async def demo_json_format() -> None:
         try:
             response = await client.get(
                 f"{BASE_URL}/{url}",
-                headers={"Accept": "application/json"},
+                headers=_auth_headers({"Accept": "application/json"}),
                 timeout=TIMEOUT,
             )
             if response.status_code == 200:
@@ -114,7 +124,7 @@ async def demo_pdf_format() -> None:
         try:
             response = await client.get(
                 f"{BASE_URL}/{url}",
-                headers={"Accept": "application/pdf"},
+                headers=_auth_headers({"Accept": "application/pdf"}),
                 timeout=TIMEOUT,
             )
             if response.status_code == 200:
@@ -135,7 +145,7 @@ async def demo_html_format() -> None:
         try:
             response = await client.get(
                 f"{BASE_URL}/{url}",
-                headers={"Accept": "text/html"},
+                headers=_auth_headers({"Accept": "text/html"}),
                 timeout=TIMEOUT,
             )
             if response.status_code == 200:
@@ -162,7 +172,7 @@ async def demo_error_handling() -> None:
             try:
                 response = await client.get(
                     f"{BASE_URL}/{url}",
-                    headers={"Accept": "text/plain"},
+                    headers=_auth_headers({"Accept": "text/plain"}),
                     timeout=10,
                 )
                 print(f"Tested {url} -> HTTP {response.status_code}")

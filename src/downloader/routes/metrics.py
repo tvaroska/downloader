@@ -7,13 +7,25 @@ import multiprocessing
 from datetime import UTC, datetime
 from typing import Any
 
-import redis.exceptions as redis_exc
 from fastapi import APIRouter, Depends, Request, Response
 
 from ..auth import get_api_key
 from ..config import Settings, get_settings
 from ..dependencies import BatchSemaphoreDep, PDFSemaphoreDep
 from ..metrics import get_metrics_collector
+
+
+class _NoRedisError(Exception):
+    """Sentinel exception when optional `redis` extra is not installed."""
+
+
+_REDIS_ERROR: type[Exception] = _NoRedisError
+try:
+    from redis.exceptions import RedisError as _RedisError
+
+    _REDIS_ERROR = _RedisError
+except ImportError:
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +75,7 @@ async def get_live_metrics(
     if job_manager is not None and hasattr(job_manager, "get_connection_stats"):
         try:
             redis_stats = await job_manager.get_connection_stats()
-        except (redis_exc.RedisError, OSError, RuntimeError) as exc:
+        except (_REDIS_ERROR, OSError, RuntimeError) as exc:
             redis_stats = {"status": "error", "error": str(exc)}
 
     http_stats: dict[str, Any] = {}
