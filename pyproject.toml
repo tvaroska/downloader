@@ -19,6 +19,7 @@ dependencies = [
     "playwright>=1.40.0",
     "limits>=5.0.0",
     "brotli>=1.2.1",
+    "charset-normalizer>=3.4.0",
     "pytesseract>=0.3.10",
     "pillow>=13.0.0",
 ]

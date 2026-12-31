@@ -328,6 +328,7 @@ source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },
+    { name = "charset-normalizer" },
     { name = "fastapi" },
     { name = "httpx", extra = ["http2"] },
     { name = "limits" },
@@ -388,6 +389,7 @@ requires-dist = [
     { name = "apscheduler", marker = "extra == 'stateful'", specifier = ">=3.10.0" },
     { name = "beautifulsoup4", specifier = ">=4.13.5" },
     { name = "brotli", specifier = ">=1.2.1" },
+    { name = "charset-normalizer", specifier = ">=3.4.0" },
     { name = "fastapi", specifier = ">=0.136.3" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.25.0" },
     { name = "limits", specifier = ">=5.0.0" },

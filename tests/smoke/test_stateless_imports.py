@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import importlib.metadata
+import json
 import pathlib
+import re
 import subprocess
 import sys
 import textwrap
 import tomllib
+from typing import Any
 
 import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_NORM_RE = re.compile(r"[-_.]+")
 _EXCLUDED_STATELESS_PACKAGES = frozenset(
     {
         "redis",
@@ -22,6 +27,53 @@ _EXCLUDED_STATELESS_PACKAGES = frozenset(
         "opentelemetry-instrumentation-redis",
     }
 )
+# FastAPI >=0.136 unconditionally imports `opentelemetry-api` (shares the `opentelemetry`
+# namespace package), so block the optional OTel subpackages explicitly alongside non-closure dists.
+_BLOCKED_NAMESPACE_SUBPACKAGES = (
+    "opentelemetry.sdk",
+    "opentelemetry.exporter",
+    "opentelemetry.instrumentation",
+)
+
+
+def _norm_dist(name: str) -> str:
+    return _NORM_RE.sub("-", name).lower()
+
+
+def _stateless_closure_packages() -> set[str]:
+    """Return normalized distribution names installed by `uv sync --frozen --no-dev`."""
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    pkgs_by_name: dict[str, list[dict[str, Any]]] = {}
+    for pkg in lock["package"]:
+        pkgs_by_name.setdefault(_norm_dist(str(pkg["name"])), []).append(pkg)
+
+    seen_nodes: set[tuple[str, str | None]] = set()
+    stack: list[tuple[str, str | None]] = [("downloader", None)]
+    while stack:
+        cur_name, cur_extra = stack.pop()
+        if (cur_name, cur_extra) in seen_nodes:
+            continue
+        seen_nodes.add((cur_name, cur_extra))
+        for pkg in pkgs_by_name.get(cur_name, []):
+            raw_deps = (
+                pkg.get("dependencies", [])
+                if cur_extra is None
+                else pkg.get("optional-dependencies", {}).get(cur_extra, [])
+            )
+            for dep in raw_deps:
+                dep_name = _norm_dist(str(dep["name"]))
+                stack.append((dep_name, None))
+                for extra in dep.get("extra", []):
+                    stack.append((dep_name, _norm_dist(str(extra))))
+    return {name for name, _ in seen_nodes}
+
+
+def _non_stateless_import_prefixes(stateless_pkgs: set[str]) -> list[str]:
+    blocked = set(_BLOCKED_NAMESPACE_SUBPACKAGES) | {"redis", "apscheduler"}
+    for mod, dists in importlib.metadata.packages_distributions().items():
+        if dists and all(_norm_dist(d) not in stateless_pkgs for d in dists):
+            blocked.add(mod)
+    return sorted(blocked)
 
 
 @pytest.mark.smoke
@@ -30,40 +82,21 @@ def test_uv_lock_stateless_closure_excludes_optional_extras() -> None:
 
     Note: `opentelemetry-api` remains pulled transitively by FastAPI >=0.136.
     """
-    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
-    deps_by_name: dict[str, list[str]] = {}
-    for pkg in lock["package"]:
-        deps = [d["name"] for d in pkg.get("dependencies", [])]
-        deps_by_name.setdefault(pkg["name"], []).extend(deps)
-    seen: set[str] = set()
-    stack = ["downloader"]
-    while stack:
-        cur = stack.pop()
-        if cur in seen:
-            continue
-        seen.add(cur)
-        stack.extend(deps_by_name.get(cur, []))
+    seen = _stateless_closure_packages()
     leaked = sorted(seen & _EXCLUDED_STATELESS_PACKAGES)
     assert not leaked, f"Optional extras leaked into stateless uv.lock closure: {leaked}"
 
 
 @pytest.mark.smoke
 def test_stateless_startup_and_extraction_without_optional_extras() -> None:
-    """Block optional extra packages and verify stateless app runs cleanly without them."""
-    script = textwrap.dedent(
+    """Block every distribution outside the `uv.lock` stateless closure and verify app runs."""
+    stateless_pkgs = _stateless_closure_packages()
+    blocked_json = json.dumps(_non_stateless_import_prefixes(stateless_pkgs))
+    script = f"BLOCKED = tuple({blocked_json})\n" + textwrap.dedent(
         """
         import importlib.abc
         import sys
         from unittest.mock import AsyncMock
-
-        # FastAPI >=0.136 unconditionally imports `opentelemetry-api`; block all optional runtime packages.
-        BLOCKED = (
-            "redis",
-            "apscheduler",
-            "opentelemetry.sdk",
-            "opentelemetry.exporter",
-            "opentelemetry.instrumentation",
-        )
 
         def _is_blocked(fullname: str) -> bool:
             return any(fullname == prefix or fullname.startswith(prefix + ".") for prefix in BLOCKED)
@@ -71,7 +104,9 @@ def test_stateless_startup_and_extraction_without_optional_extras() -> None:
         class _Blocker(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
                 if _is_blocked(fullname):
-                    raise ModuleNotFoundError(f"Blocked optional extra: {fullname}", name=fullname)
+                    raise ModuleNotFoundError(
+                        f"Blocked non-stateless dependency: {fullname}", name=fullname
+                    )
                 return None
 
         sys.meta_path.insert(0, _Blocker())
@@ -79,12 +114,15 @@ def test_stateless_startup_and_extraction_without_optional_extras() -> None:
             if _is_blocked(mod):
                 del sys.modules[mod]
 
+        import uvicorn
         from fastapi.testclient import TestClient
         from downloader.config import Settings, TelemetryConfig
         from downloader.dependencies import get_http_client, get_robots_checker
         from downloader.main import app
         from downloader.telemetry import configure_telemetry
+        from downloader.transformers import ocr
 
+        _ = (ocr, uvicorn)
         html = (
             b'<html><head><meta property="og:title" content="Stateless">'
             b'<meta property="og:description" content="Check"></head>'
@@ -114,9 +152,14 @@ def test_stateless_startup_and_extraction_without_optional_extras() -> None:
             assert client.get("/health").status_code == 200
             assert client.post("/batch", json={"urls": [{"url": "https://example.com"}]}).status_code == 503
             assert client.get("/schedules").status_code == 503
-            resp = client.get("/https://93.184.216.34/doc", headers={"Accept": "text/markdown"})
-            assert resp.status_code == 200, resp.text
-            assert "Stateless" in resp.text and "Works cleanly." in resp.text
+            for accept in ("text/markdown", "text/plain", "text/html", "application/json"):
+                resp = client.get("/https://93.184.216.34/doc", headers={"Accept": accept})
+                assert resp.status_code == 200, f"{accept}: {resp.text}"
+            multi = client.get(
+                "/https://93.184.216.34/doc", headers={"Accept": "text/html, text/markdown"}
+            )
+            assert multi.status_code == 200, multi.text
+            assert "Stateless" in multi.json()["text/markdown"]
 
         try:
             configure_telemetry(TelemetryConfig(enabled=True))
