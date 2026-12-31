@@ -7,13 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.9] - 2026-12-31
+
 ### Added
 - `X-Render-Status` (`rendered`, `not_needed`, `unavailable`) and `X-Rendered-With-JS` on multi-format, PDF, and screenshot responses
 - `CONTENT_MAX_MULTI_FORMAT_BYTES` (default 20 MiB) cap on raw UTF-8 multi-format JSON responses (`HTTP 413` on overflow)
 - `Retry-After: 5` header on browser-capacity `503` responses
 - `html_rendering_skipped_total` and `multi_format_partial_conversions_total` Prometheus counters
 - Pre-tag release-readiness gate (`scripts/check_release_ready.py`)
-- Optional dependency extras (`[stateful]`, `[telemetry]`, `[all]`) excluded from the stateless Docker image
+- Optional dependency extras (`[stateful]`, `[telemetry]`, `[all]`) excluded from the stateless Docker image (`opentelemetry-api` remains transitive via FastAPI)
 
 ### Changed
 - Main-story HTML extraction preserves nested story `<header>` elements and prefers primary landmarks over teaser/related `<article>` cards
@@ -29,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `BrowserSession` route-guard task drain with bounded `unroute_all(behavior="wait")` before `ctx.close()` (`R119`/`DLC-8`)
 - Duplicate `X-Forwarded-For` header joining in `RateLimitMiddleware` (`DLS-1`) and single-HTML auto-render serialization with binary captures (`DLS-3`)
 - Schemeless URL and exception-message credential redaction, `BrowserEgressProxy` multi-IP failover/port parsing/`Host` userinfo stripping, HTTP method metrics allowlist, OCR `TypeError -> 422`, screenshot `timeout_ms` propagation, IDN `X-Original-URL` punycode, and unreachable `HTTPClient` startup log
+- Declared `charset-normalizer>=3.4.0` as a direct dependency and enforced the full `uv.lock` stateless closure in `tests/smoke/test_stateless_imports.py`
 
 ## [0.8.8] - 2026-12-12
 

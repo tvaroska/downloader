@@ -33,7 +33,7 @@ docker run -p 8000:8000 -e DOWNLOADER_KEY=your-secret-key -e ENVIRONMENT=product
 - **Unsupported / frozen surfaces:** `/batch`, `/schedules`, split API/worker mode, and OpenTelemetry SDK/exporters/instrumentation live behind optional extras (`downloader[stateful]`, `downloader[telemetry]`, excluded from the default Docker image; `opentelemetry-api` remains pulled transitively by FastAPI) and are unsupported until a named caller adopts them and clears `M0-11`–`M0-13` in [`docs/roadmap.md`](docs/roadmap.md). JavaScript and Go SDKs under `sdks/` are frozen.
 - **Explicit non-goals:** Multi-tenant per-key quotas (permanently dropped), general-purpose distributed crawling, and arbitrary JavaScript evaluation.
 
-## Security & Resource Isolation (`v0.8.8`)
+## Security & Resource Isolation (`v0.8.9`)
 
 - **4-Stage SSRF Defense-in-Depth (`SSRFSafeHTTPTransport`)**:
   - Resolves hostnames via non-blocking `asyncio.to_thread` and pins the verified IP address directly at socket connect time (`connect_tcp` in `SSRFSafeNetworkBackend` with `trust_env=False`), closing DNS-rebinding TOCTOU windows.
@@ -207,9 +207,9 @@ uv run --no-sync pytest -m integration -v
 uv run --no-sync pytest -m e2e -v
 ```
 
-## Implementation Status (`v0.8.8`)
+## Implementation Status (`v0.8.9`)
 
-**Delivered through `v0.8.8`:**
+**Delivered through `v0.8.9`:**
 - Single-pass `domcontentloaded` + bounded `networkidle` settle (`v0.6.2`) eliminating navigation hangs on tracker-heavy origins
 - Direct URL endpoint (`GET /{url}`) with single- and multi-format `Accept` content negotiation (`text/plain`, `text/markdown`, `text/html`, `application/json`, `application/pdf`, `image/png`, `image/jpeg`) plus `?output=screenshot|pdf`, `?actions=`, and `?ocr=true`
 - Scripted rendering endpoint (`POST /render`) executing strictly allowlisted declarative Playwright actions (`src/downloader/browser/actions.py`, zero raw JS eval)
