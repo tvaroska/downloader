@@ -19,7 +19,7 @@ from downloader.http_client import ContentTooLargeError, HTTPClient, HTTPTimeout
 from downloader.logging_config import CustomJsonFormatter
 from downloader.main import app
 from downloader.models.responses import BatchURLRequest
-from downloader.ratelimit_middleware import RateLimitMiddleware
+from downloader.ratelimit_middleware import RateLimitMiddleware, reset_rate_limiter
 from downloader.services.batch_processor import process_single_url_in_batch
 from downloader.validation import EgressPolicy, SSRFProtectionError
 
@@ -354,7 +354,8 @@ class TestRateLimitMiddlewareEnforcement:
             app.dependency_overrides.pop(get_http_client, None)
             app.dependency_overrides.pop(get_robots_checker, None)
             monkeypatch.delenv("RATELIMIT_DOWNLOAD_LIMIT", raising=False)
-            reload_settings()
+            app.state.settings = reload_settings()
+            reset_rate_limiter()
 
 
 @pytest.mark.unit

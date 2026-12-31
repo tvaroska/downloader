@@ -10,6 +10,7 @@ import ipaddress
 import os
 import re
 import socket
+import sys
 from typing import Any
 from urllib.parse import urlparse
 
@@ -139,6 +140,17 @@ def _assert_allowed_target(host: object, allowed_hosts: set[str], label: object)
         )
 
 
+def _reset_loaded_app_state() -> None:
+    fresh_settings = reload_settings()
+    main_mod: Any = sys.modules.get("downloader.main")
+    state = getattr(getattr(main_mod, "app", None), "state", None)
+    if state is not None and hasattr(state, "settings"):
+        state.settings = fresh_settings
+    rl_mod: Any = sys.modules.get("downloader.ratelimit_middleware")
+    if rl_mod is not None:
+        rl_mod.reset_rate_limiter(getattr(state, "limiter", None))
+
+
 @pytest.fixture(autouse=True)
 def _offline_fixture_dns(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Resolve allowlisted fixture domains deterministically without live network DNS.
@@ -151,8 +163,8 @@ def _offline_fixture_dns(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
     if request.node.get_closest_marker("network") or request.node.get_closest_marker("e2e"):
         return
 
-    # Refresh settings at test start so prior tests patching env never leak into global `_settings`.
-    reload_settings()
+    # Refresh global, app-state, and rate-limiter state so prior tests never leak across xdist workers.
+    _reset_loaded_app_state()
 
     allow_configured_redis = bool(request.node.get_closest_marker("requires_redis"))
     allowed_redis_hosts: set[str] = set()
